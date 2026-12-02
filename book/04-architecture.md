@@ -23,8 +23,15 @@ LiveMonitor
  │    └── bubbles()                latest flags + human-readable notes
  ├── probes
  │    ├── start_probe() / _run_probe() / probe_summaries() / probe_tail()
+  ├─ record / replay
+  │    ├─ _rec_fh                (open JSONL; one raw line per successful poll)
+  │    ├─ ReplaySource           (trace index: (ts, byte_offset) per record)
+  │    ├─ _replay_load()         (pre-ingests the whole trace -> points array)
+  │    ├─ _detect_steps()        (recorded points -> walkthrough steps: arrival/queue/decode/...)
+  │    ├─ _replay_pump()         (advances the playback cursor on the recorded clock)
+  │    └─ replay_control()       (play/pause/speed/seek, all under the lock)
  └── serving
-      ├── snapshot()               the JSON the browser consumes
+      ├── snapshot()               the JSON the browser consumes (replay: + replay state & steps)
       └── make_handler()           ThreadingHTTPServer handler (routes + _json/_file)
 ```
 
@@ -56,6 +63,13 @@ Three independent worlds, one shared object:
    completion and recording its own `ttft/itl/e2e/text`. They write only to
    `self.probes[pid]`, which other threads read (also under the lock for the
    counter fields, but a probe's own fields are effectively owned by its thread).
+
+In **replay mode** the poll thread is replaced by a fourth world: a **replay
+pump** thread that advances the playback cursor on the recorded clock (a
+`bisect` over the trace's timestamps every 100 ms), while a one-shot
+**replay loader** thread pre-ingests the whole trace into a points array before
+serving starts. The HTTP threads and the lock are unchanged — `snapshot()`
+just reads "up to the cursor" instead of "up to now".
 
 ## The one lock
 
@@ -120,6 +134,9 @@ GET /api/snapshot        -> snapshot()
 GET /api/probes          -> {probes: probe_summaries()}
 GET /api/probe/tail?id=P<n> -> probe_tail(P<n>)   (404 if unknown)
 POST /api/probe          -> start_probe(kind, burst)
+GET /api/replay         -> replay state (replay mode only)
+POST /api/replay         -> {"action": "toggle|play|pause"} / {"speed": n} /
+                            {"frac": 0..1} / {"ts": epoch}  (replay mode only)
 *                        -> 404
 ```
 
@@ -135,10 +152,78 @@ Two helpers keep it terse:
 The probe `POST` body is `{"kind": "fast|med|long", "burst": n}`; it returns
 `{"ids": [...], "error": ...}` and a `409` if the cap is hit.
 
+## Recording and replay
+
+The monitor's data path is `raw /metrics text -> parse -> aggregate -> point ->
+flags`. That ordering is what makes recording *cheap and future-proof*: the
+thing worth keeping is the **raw text**, not our parse of it.
+
+**The trace format** is JSONL with two kinds of lines:
+
+```jsonc
+// line 1 — session header: when, where, what config
+{ "ts": 1780000000.123, "type": "session", "engine": "http://…",
+  "model_id": "…", "server_info": { "tp": 2, "kv_total": 400491, … } }
+// then one per successful poll — raw dump, timestamps from time.time()
+{ "ts": 1780000000.623, "type": "metrics", "text": "# HELP sglang:…" }
+```
+
+Raw text, not parsed values, for two reasons: it is **engine-agnostic** (the
+same file re-parses cleanly through the `--metrics` mapping of Chapter 9), and
+it survives parser fixes (a trace recorded today replays correctly through
+tomorrow's `server.py`). The cost is size: SGLang's dump is verbose (~150 KB
+per poll), so a clean 2 Hz session is ~1 GB/hour — record sessions, not days.
+
+**The recording side** is deliberately boring: `start()` opens the file in
+append mode, writes the header, and `_poll()` writes one line *after* a
+successful ingest. A failed poll writes nothing — a gap in the trace is an
+honest gap (the poll really didn't happen), and the replay clock simply skips
+it. Nothing else in the live path knows recording is on; the only visible side
+effect is the `record` field in the snapshot, which the UI turns into a
+`● REC` badge.
+
+**The replay side** has three moving parts:
+
+1. **`ReplaySource`** indexes the file without loading it: one
+   `(ts, byte_offset)` pair per record (streamed in a first pass), so seeking
+   is a `seek()` + one `json.loads`.
+2. **`_replay_load()`** pre-ingests the *entire* trace into a points array
+   before serving starts — same `_parse_collapsed -> aggregate -> _make_point
+   -> _flag_point` chain, with the previous counters/histograms threaded
+   through sequentially. This is the key guarantee: **replay numbers are
+   computed by the same code over the same bytes**, so a panel you can't
+   explain live, you can replay and scrub until you can. Pre-loading also makes
+   seeking O(1) — every frame already exists.
+3. **`_replay_pump()`** advances a cursor on the *recorded* clock. Playback is
+   anchored: `replay_time = (wall_now - wall_anchor) * speed + ts_anchor`,
+   re-anchored on every play/speed/seek so a speed change never jumps the
+   picture; the pump does a `bisect` over the timestamp index every 100 ms.
+4. **`_detect_steps()`** (replay only) turns the finished points array into a
+   step-by-step account of the scheduling story — the *walkthrough* (Chapter
+   8). A two-pass state machine over the same gauges the live dashboard uses:
+   a *run* (maximal range with `running > 0`) opens with an *arrival* or
+   *admission* beat, running/queue transitions inside it become
+   *admission/completion/retraction/queued* beats (the
+   `num_retracted_reqs` counter is what separates a completion from a
+   retraction), and the quiet stretches between beats become *decode*
+   fillers; stretches with running and queue both zero for ≥ 3 s become
+   *idle* steps. Each step is `{kind, start, end, stats}` — timestamps plus
+   plain aggregates over its window (n arrived, peak queue, average rate,
+   prompt-token jump). It never reads the trace's text, so a step is always a
+   restatement of numbers the panels already show; blips are dropped and a
+   busy trace caps at 60 steps, beats first.
+
+The snapshot in replay mode is the same shape as live: `now` is the point at
+the cursor, `history` is the 2 min *before* the cursor, `bubbles` are recomputed
+from that point, and a `replay` object carries `playing / speed / pos_frac /
+ts` for the transport plus the `steps` list for the walkthrough. What changes
+in the UI (Chapter 8): the wall clock becomes the recorded clock, the probe
+layer is disabled, and the probe buttons are replaced by the transport bar.
+
 ## Why one class and not a framework
 
 There's no routing framework, no ORM, no DI container — on purpose. The "API" is
 four GET routes and one POST. A framework would add indirection for no benefit and
-would hide the data path we want to stay readable. The handler is ~70 lines and the
-class is ~450; the entire monitor fits in your head, which is a feature, not a
-limitation.
+would hide the data path we want to stay readable. The handler is ~90 lines and the
+class is ~600 (a little over 1000 with the record/replay machinery); the entire
+monitor still fits in your head, which is a feature, not a limitation.

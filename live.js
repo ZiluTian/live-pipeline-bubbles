@@ -1,9 +1,14 @@
 'use strict';
 /*
- * live.js — dashboard for the live SGLang monitor (live/server.py).
+ * live.js — dashboard for the live pipeline-bubble monitor (server.py).
  * Polls /api/snapshot every 500 ms; draws four panels over the last 2 min:
  *   requests in flight · KV cache · token throughput · latency.
- * Probe buttons POST /api/probe; the tail box follows the newest live probe.
+ * Live mode: probe buttons POST /api/probe; the tail box follows the newest
+ *   live probe; a "● REC" badge shows when the server is recording a trace.
+ * Replay mode (server started with --replay TRACE): the probe buttons are
+ *   replaced by a transport bar (play/pause, ±60 s, speed, scrub) that
+ *   drives /api/replay; the panels show the recorded history up to the
+ *   playback cursor.
  */
 
 const WINDOW_S = 120;
@@ -15,6 +20,9 @@ let serverInfo = {};
 let lastNow = null;
 let lastBubbles = null;
 let tailId = null;
+let mode = 'live';      // 'live' | 'replay' (from the snapshot)
+let rep = null;         // latest replay state {playing, speed, pos_frac, ts, ...}
+let scrubbing = false;  // suppress scrub-fill updates while the user drags
 
 /* ---------------- formatting ---------------- */
 
@@ -378,15 +386,270 @@ function updateEngineLabel(s) {
   let host = s.engine || '';
   const ci = host.indexOf('://');
   if (ci >= 0) host = host.slice(ci + 3);
+  const eng = i.version ? 'SGLang ' + i.version : 'engine';
   $('#engineLabel').textContent =
-    `SGLang ${i.version || '?'} · ${i.model || s.model_id || 'model'} · TP=${i.tp != null ? i.tp : '?'} · ` +
+    `${eng} · ${i.model || s.model_id || 'model'} · TP=${i.tp != null ? i.tp : '?'} · ` +
     `KV ${fmt(i.kv_total)} tok · ${i.max_running || '?'} running slots · chunk ${fmt(i.chunk_prefill)} · ` +
     `${i.schedule_policy || '?'} · spec ${i.spec_draft || 0} draft` +
     ` · ${host}`;
   $('#srcHost').textContent = s.engine;
-  const ok = s.poll.ok && (s.poll.stale_ms == null || s.poll.stale_ms < 2500);
-  $('#liveDot').style.color = ok ? '#22c55e' : '#ef4444';
-  $('#liveState').textContent = ok ? 'live' : (s.history.length ? 'stale' : 'connecting');
+  if (s.mode === 'replay') {
+    $('#liveDot').style.color = '#8b5cf6';
+    $('#liveState').textContent = rep && rep.playing ? 'replay' : (rep && rep.ended ? 'replay · end' : 'replay · paused');
+  } else {
+    const ok = s.poll.ok && (s.poll.stale_ms == null || s.poll.stale_ms < 2500);
+    $('#liveDot').style.color = ok ? '#22c55e' : '#ef4444';
+    $('#liveState').textContent = ok ? 'live' : (s.history.length ? 'stale' : 'connecting');
+  }
+}
+
+/* mode chrome: header tag, REC badge, probe vs transport visibility, blurb/footer */
+
+function updateModeChrome(s) {
+  const isRep = s.mode === 'replay';
+  const tag = $('#modeTag');
+  tag.textContent = isRep ? 'replay · recorded trace' : 'real engine · /metrics @ 2 Hz';
+  tag.style.color = isRep ? '#8b5cf6' : '';
+  tag.style.borderColor = isRep ? 'rgba(139,92,246,.45)' : '';
+  $('#transport').hidden = !isRep;
+  $('#probeBtns').style.display = isRep ? 'none' : '';
+  const rec = s.record;
+  $('#recBadge').hidden = !(!isRep && rec && rec.active);
+  if (rec && rec.active) $('#recFile').textContent = rec.path || '';
+  $('#blurb').innerHTML = isRep
+    ? 'Offline <b>replay</b> of a recorded trace — the exact same pipeline ' +
+      '(parse → aggregate → bubble flags) over the raw /metrics dumps captured at recording time. ' +
+      'Probes are disabled (a trace has no engine to talk to); use the transport to scrub the session.'
+    : 'Live view of a <b>SGLang scheduler</b>. Engine-level gauges arrive every 0.5&nbsp;s; the “probe” buttons send small synthetic requests so you can follow a <i>named</i> request through queue&nbsp;→&nbsp;prefill&nbsp;→&nbsp;decode in real time.';
+  $('#srcNote').innerHTML = isRep
+    ? 'Replayed trace: raw <code>sglang:*</code> dumps recorded from <span id="srcHost">…</span>, fed through the live pipeline at their recorded timestamps.'
+    : 'Source: SGLang <code>sglang:*</code> gauges from <span id="srcHost">…</span>/metrics (0.5 s poll, read-only).';
+}
+
+/* ---------------- replay transport ---------------- */
+
+function fmtClock(ts) { return new Date(ts * 1000).toLocaleTimeString('en-GB', { hour12: false }); }
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+}
+
+function updateReplayUI() {
+  if (!rep) return;
+  $('#btnPlay').textContent = rep.playing ? '⏸' : (rep.ended ? '↻' : '▶');
+  document.querySelectorAll('#speeds button').forEach(b =>
+    b.classList.toggle('on', Math.abs(parseFloat(b.dataset.speed) - rep.speed) < 0.01));
+  if (rep.ts != null && rep.start_ts != null && rep.end_ts != null) {
+    const dur = rep.end_ts - rep.start_ts;
+    $('#repTime').textContent = fmtDur(rep.pos_frac * dur) + ' / ' + fmtDur(dur) + ' · ' + fmtClock(rep.ts);
+  }
+  if (!scrubbing) $('#scrubFill').style.width = (rep.pos_frac * 100).toFixed(2) + '%';
+}
+
+function postReplay(body) {
+  return fetch('/api/replay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(r => r.json()).catch(() => null);
+}
+
+function wireTransport() {
+  $('#btnPlay').addEventListener('click', () => postReplay({ action: 'toggle' }));
+  $('#btnBack').addEventListener('click', () => { if (rep && rep.ts != null) postReplay({ ts: rep.ts - 60 }); });
+  $('#btnFwd').addEventListener('click', () => { if (rep && rep.ts != null) postReplay({ ts: rep.ts + 60 }); });
+  document.querySelectorAll('#speeds button').forEach(b =>
+    b.addEventListener('click', () => postReplay({ speed: parseFloat(b.dataset.speed) })));
+  const scrub = $('#scrub');
+  const fracFrom = e => {
+    const r = scrub.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  };
+  scrub.addEventListener('pointerdown', e => {
+    if (!rep || !rep.ready) return;
+    scrubbing = true;
+    scrub.setPointerCapture(e.pointerId);
+    const f = fracFrom(e);
+    $('#scrubFill').style.width = (f * 100).toFixed(2) + '%';
+    postReplay({ frac: f });
+    e.preventDefault();
+  });
+  scrub.addEventListener('pointermove', e => {
+    if (!scrubbing) return;
+    const f = fracFrom(e);
+    $('#scrubFill').style.width = (f * 100).toFixed(2) + '%';
+    postReplay({ frac: f });
+  });
+  const stop = () => { scrubbing = false; };
+  scrub.addEventListener('pointerup', stop);
+  scrub.addEventListener('pointercancel', stop);
+}
+
+/* ---------------- guided walkthrough (replay) ---------------- */
+
+let steps = [];        // from the snapshot's replay.steps (server-detected)
+let stepOpen = false;
+let stepIdx = -1;
+let dotsFor = -1;      // steps.length when the scrubber dots were last drawn
+
+const KIND_INFO = {
+  idle:       { label: 'idle',       bubbles: [5, 2], panel: 'pKV'  },
+  arrival:    { label: 'arrival',    bubbles: [1, 2], panel: 'pReq' },
+  admission:  { label: 'admission',  bubbles: [1, 2], panel: 'pReq' },
+  queued:     { label: 'queue ①',    bubbles: [1],    panel: 'pReq' },
+  decode:     { label: 'decode',     bubbles: [6],    panel: 'pTok' },
+  completion: { label: 'completion', bubbles: [4, 2], panel: 'pTok' },
+  retraction: { label: 'retraction', bubbles: [2],    panel: 'pReq' },
+};
+
+function narrate(s) {
+  const i = serverInfo;
+  const chunk = i.chunk_prefill || 4096;
+  const slots = i.max_running || 4;
+  const spec = i.spec_draft || 0;
+  const st = s.stats || {};
+  const pl = (x) => (x === 1 ? '' : 's');
+  switch (s.kind) {
+    case 'idle':
+      return ['The engine is idle',
+        `<b>⑤ idle:</b> no running requests, no queue — but the KV pool is not empty. ` +
+        `${fmt(st.occ)} of ${fmt(st.total)} tokens (${st.total ? fmt(st.occ / st.total * 100) : 0}%) still hold ` +
+        `<b>evictable radix-cache prefixes</b> from earlier conversations (grey band in the KV panel), so the next ` +
+        `request's prefill will be mostly a cache hit. When this client is the engine's only load, the pauses ` +
+        `<i>between</i> its tool calls look exactly like this.`];
+    case 'arrival':
+      return [`Concurrent arrival — ${st.n} request${pl(st.n)}`,
+        `<b>${st.n === 1 ? 'A request arrives' : fmt(st.n) + ' requests arrive at the same time'}</b> ` +
+        `and ${st.n === 1 ? 'is' : 'are all'} admitted at once: running slots are free ` +
+        `and the KV gate (②) is open, so no queue forms (① stays off). What happens next is the heart of ` +
+        `<b>continuous batching</b>: each prompt is prefilled in chunks of ≤ ${fmt(chunk)} tokens, and those chunks ` +
+        `<i>share forward passes</i> with the one decode token every running stream produces — the <b>mixed pass</b>. ` +
+        `All ${fmt(st.run)} streams progress in the same passes.`];
+    case 'admission':
+      return [`Admission from the queue`,
+        `<b>${st.n} queued request${pl(st.n)} moved into the running batch.</b> Admissions happen pass by pass, under the ` +
+        `${slots}-slot cap: a slot freed by a completion is filled from ① on the next pass. The queue drains one request ` +
+        `per freed slot — and only while the KV gate (②) has room for a prefill chunk.`];
+    case 'queued':
+      return [`Requests are waiting (①)`,
+        `<b>Up to ${st.qmax} request${pl(st.qmax)} queued</b> for ${st.dur}s, waiting for a free slot. Nothing moves until ` +
+        `a slot frees <i>and</i> the KV gate (②) has room for a prefill chunk — the queue depth and the KV panel tell the ` +
+        `same story from two sides. This is where the <code>queue_time</code> histogram accumulates.`];
+    case 'decode': {
+      const per = st.n ? ' ≈ ' + fmt(st.rate / st.n) + ' per stream' : '';
+      const rate = st.rate == null ? 'decode in progress' : '~' + fmt(st.rate) + ' tok/s total' + per;
+      return [`Steady-state decode${st.rate == null ? '' : ' · ' + fmt(st.rate) + ' tok/s'}`,
+        `<b>${st.n ? '~' + st.n + ' stream' + pl(st.n) + ' in flight, ' : ''}${rate}.</b> Every forward pass produces up to ` +
+        `one token <i>per stream</i> (speculative decoding tries ${spec} draft tokens and keeps whatever verifies). The ` +
+        `pass's wall time is the <b>ITL for every stream in the batch</b> — which is exactly why the slot count is a ` +
+        `throughput-vs-latency trade: more streams per pass → more tokens/second, slower passes.`];
+    }
+    case 'completion': {
+      const tokLine = (st.tok || 0) >= 100
+        ? `the counter jumps in this window (${fmt(st.tok)} prompt tokens)`
+        : 'prompt tokens are batched into the counter <i>at completion</i>, so the ④ spike lands here — not when the prefill started';
+      return [`Completion — ${st.n} request${pl(st.n)}`,
+        `<b>${st.n} request${pl(st.n)} ${st.n === 1 ? 'finishes' : 'finish'}.</b> Two things to notice. (1) ${tokLine} — this is why the ④ big-prefill bubble ` +
+        `lights up at the <i>end</i> of a request's life. (2) The finished requests' KV is <b>not freed</b> — it becomes ` +
+        `radix-cache (evictable, grey band), so the next turn of those conversations is mostly a cache hit. The freed ` +
+        `slot${st.n === 1 ? ' is' : 's are'} available immediately.`];
+    }
+    case 'retraction':
+      return [`KV pressure — retraction`,
+        `<b>${st.n} running request${pl(st.n)} ${st.n === 1 ? 'was' : 'were'} retracted</b> — pushed out of the running batch to make room for a ` +
+        `prefill chunk (watch ②). Their KV is evicted to the cache, not discarded; they re-enter as prefill on a later ` +
+        `pass. Retraction is the engine's admission control under memory pressure: it prefers to delay a running stream ` +
+        `rather than stall a new one.`];
+    default:
+      return [s.kind, ''];
+  }
+}
+
+function stepForTs(ts) {
+  if (!steps.length || ts == null) return -1;
+  let best = 0;
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i].start <= ts + 0.25) best = i; else break;
+  }
+  return best;
+}
+
+function clearHl() {
+  document.querySelectorAll('.hl').forEach(el => el.classList.remove('hl'));
+}
+
+function applyHl(s) {
+  clearHl();
+  const info = KIND_INFO[s.kind] || {};
+  (info.bubbles || []).forEach(b => {
+    const el = document.querySelector(`.bubble[data-b="${b}"]`);
+    if (el) el.classList.add('hl');
+  });
+  if (info.panel) {
+    const p = document.getElementById(info.panel);
+    if (p) p.closest('.panel').classList.add('hl');
+  }
+}
+
+function renderStepCard() {
+  const card = $('#stepCard');
+  if (!stepOpen || !steps.length) {
+    card.hidden = true;
+    clearHl();
+    $('#btnWalk').classList.remove('on');
+    return;
+  }
+  const s = steps[stepIdx];
+  if (!s) { card.hidden = true; return; }
+  card.hidden = false;
+  $('#btnWalk').classList.add('on');
+  $('#stepCount').textContent = `step ${stepIdx + 1} / ${steps.length} · ${fmtClock(s.start)}–${fmtClock(s.end)}`;
+  const [title, body] = narrate(s);
+  $('#stepTitle').textContent = title;
+  $('#stepBody').innerHTML = `<span class="k">${(KIND_INFO[s.kind] || {}).label || s.kind}</span>` + body;
+  applyHl(s);
+}
+
+function renderStepDots() {
+  if (dotsFor === steps.length) return;
+  dotsFor = steps.length;
+  const scrub = $('#scrub');
+  scrub.querySelectorAll('.scrub-dot').forEach(d => d.remove());
+  if (!steps.length || rep.start_ts == null || rep.end_ts == null) return;
+  const dur = Math.max(1e-9, rep.end_ts - rep.start_ts);
+  steps.forEach(s => {
+    const dot = document.createElement('div');
+    dot.className = 'scrub-dot';
+    dot.style.left = (Math.max(0, Math.min(1, (s.start - rep.start_ts) / dur)) * 100).toFixed(3) + '%';
+    dot.title = (KIND_INFO[s.kind] || {}).label || s.kind;
+    dot.addEventListener('click', e => { e.stopPropagation(); postReplay({ ts: s.start }); });
+    scrub.appendChild(dot);
+  });
+}
+
+function wireWalkthrough() {
+  $('#btnWalk').addEventListener('click', () => {
+    if (mode !== 'replay' || !steps.length) return;
+    stepOpen = !stepOpen;
+    if (stepOpen) stepIdx = Math.max(0, stepForTs(rep && rep.ts));
+    renderStepCard();
+  });
+  $('#stepClose').addEventListener('click', () => { stepOpen = false; renderStepCard(); });
+  $('#stepPrev').addEventListener('click', () => {
+    if (!steps.length) return;
+    stepIdx = Math.max(0, stepIdx - 1);
+    postReplay({ ts: steps[stepIdx].start });
+    renderStepCard();
+  });
+  $('#stepNext').addEventListener('click', () => {
+    if (!steps.length) return;
+    stepIdx = Math.min(steps.length - 1, stepIdx + 1);
+    postReplay({ ts: steps[stepIdx].start });
+    renderStepCard();
+  });
+  $('#stepAuto').addEventListener('change', e => {
+    if (e.target.checked) postReplay({ action: 'play', speed: 1 });
+  });
 }
 
 /* ---------------- probes ---------------- */
@@ -406,6 +669,12 @@ async function fireProbe(kind, burst) {
 }
 
 function updateProbeTable(s) {
+  if (s.mode === 'replay') {
+    $('#probeTable tbody').innerHTML =
+      '<tr><td colspan="9" style="color:#5b6778">probes are disabled in replay — a trace has no engine to talk to</td></tr>';
+    tailId = null;
+    return;
+  }
   const rows = (s.probes || []).map(p => {
     const now = s.poll ? new Date().getTime() / 1000 : 0;
     const elapsed = p.live ? Math.max(0, (Date.now() / 1000 - p.submitted)).toFixed(1) + 's'
@@ -451,11 +720,26 @@ async function tick() {
   try {
     s = await (await fetch('/api/snapshot')).json();
   } catch (e) { return; }
+  mode = s.mode || 'live';
+  rep = s.replay || null;
+  steps = (rep && rep.steps) || [];
+  updateModeChrome(s);
+  if (mode === 'replay') {
+    updateReplayUI();
+    renderStepDots();
+    if (stepOpen && rep.ts != null) {
+      const idx = stepForTs(rep.ts);
+      if (idx >= 0) stepIdx = idx;   // card follows the cursor
+      renderStepCard();
+    }
+  }
   hist = s.history || [];
   serverInfo = s.server_info || {};
   lastNow = s.now;
   if (!hist.length) {
-    $('#engineLabel').textContent = 'polling engine…';
+    $('#engineLabel').textContent = mode === 'replay'
+      ? 'loading trace… ' + ((rep && rep.total) || 0) + ' polls recorded'
+      : 'polling engine…';
     return;
   }
   updateEngineLabel(s);
@@ -470,6 +754,8 @@ async function tick() {
 }
 
 buildChips();
+wireTransport();
+wireWalkthrough();
 $('#btnProbe').addEventListener('click', () => fireProbe('med', 1));
 $('#btnBurst').addEventListener('click', () => fireProbe('med', 4));
 $('#btnLong').addEventListener('click', () => fireProbe('long', 1));

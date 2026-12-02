@@ -12,6 +12,10 @@ synthetic **probe** requests let you follow a *named* request through
   the dashboard on `http://127.0.0.1:8787`.
 - **Portable** — point it at any host, any model, and (with a metric-name
   mapping) any engine that exposes Prometheus-style metrics.
+- **Record & replay** — record any session (`--record trace.jsonl`) and replay
+  it later with no engine at all (`--replay trace.jsonl`): the trace is fed
+  through the *same* pipeline at its recorded timestamps, with a transport
+  (play/pause, ±60 s, 1×–64×, scrub).
 - **Honest** — everything is measured from the engine except bubble ③, which is
   inferred and labeled as such on the page.
 
@@ -66,6 +70,9 @@ python server.py
 | `--host` | `127.0.0.1` | bind address (use `0.0.0.0` to expose on a LAN) |
 | `--poll` | `0.5` | seconds between `/metrics` polls |
 | `--metrics FILE` | — | JSON mapping logical metric names → this engine's metric names (see [Portability](#portability)) |
+| `--record PATH` | — | live mode: append every raw `/metrics` dump to a JSONL trace (see [Record & replay](#record--replay-offline-mode)) |
+| `--replay TRACE` | — | offline mode: replay a recorded trace instead of polling an engine |
+| `--speed N` | `1` | replay speed multiplier (0.25–64); changeable live from the transport |
 
 ## What you see
 
@@ -101,6 +108,71 @@ small synthetic requests and follows each one in real time. Probes are capped
 engine. `+ probe` / `burst ×4` / `long probe` buttons fire them; `burst ×4`
 fills all running slots so you can watch ① form.
 
+## Record & replay (offline mode)
+
+The monitor's data path is `raw /metrics text → parse → aggregate → points →
+bubble flags`, so a trace is just **raw dumps with timestamps** — engine-
+agnostic, and re-parseable later if the parser is ever fixed.
+
+```bash
+# record (live mode)
+python server.py --engine http://YOUR-HOST:30000 --record traces/session.jsonl
+#   → a "● REC traces/session.jsonl" badge appears in the dashboard header
+
+# replay (offline — no engine required)
+python server.py --replay traces/session.jsonl --speed 4
+#   → the probe buttons become a transport: play/pause, ±60 s, 1×–64×, scrubber
+```
+
+A trace contains:
+
+- a **session header** (line 1): when it was recorded, the engine URL, the
+  model id, and the engine config captured at the time (`/get_server_info`) —
+  replay re-shows all of it;
+- **one line per poll**: `{"ts": <epoch>, "type": "metrics", "text": <raw /metrics>}`
+  — raw text, not parsed values. SGLang's dump is verbose (~150 KB/poll → ~1 GB/h
+  at a clean 2 Hz), so record in sessions, not all day.
+
+In replay, every panel, chip and bubble flag ①–⑥ is computed by the *same code*
+over the *same recorded data* — the only difference is that the clock is the
+recorded one. Probes are disabled (a trace has no engine to talk to); probes
+fired *during* a recording show up only as their effect on the gauges (running
+spiking, prompt/decode rate), not as named rows.
+
+`traces/sample.jsonl` is a ~45 s capture against a real engine (engine address
+scrubbed) so you can try replay immediately:
+
+```bash
+python server.py --replay traces/sample.jsonl
+```
+
+> Traces may contain your engine address and model name. `traces/*` is
+> git-ignored by default, except the scrubbed sample.
+
+### Walkthrough: how the scheduler works (replay only)
+
+Replay doubles as a teaching tool. In replay mode, the transport has a
+**"how it works"** button: the server detects the scheduling story in the
+recorded points (arrivals, queueing, admissions, completions, retractions,
+steady decode, idle stretches — each with its measured stats) and the
+dashboard turns it into a **step-by-step walkthrough**:
+
+- a **step card** above the blurb narrates the current step ("Concurrent
+  arrival — 2 requests", "Steady-state decode · 265 tok/s", "Completion — 1
+  request", …) with the numbers from the trace, not from the prose;
+- the relevant **bubbles and panel highlight** as the story moves (arrival →
+  ①②, completion → ④②, decode → ⑥, …);
+- the scrubber gets one **dot per step** — click a dot to jump to it; `«` / `»`
+  step backward/forward; **auto-play** keeps 1× playing and the card follows
+  the cursor on its own.
+
+The detector is deliberately conservative — a step is only emitted when the
+recorded gauges actually say so (running 0→k, running down with/without
+`num_retracted_reqs` up, queue 0→n, …), so it stays honest on both a clean
+burst capture and a busy shared engine (the beat list caps at 60 steps,
+prioritizing the story beats over filler). Live mode has no walkthrough: it
+has no recorded timeline to walk through.
+
 ## Portability
 
 **Different model, same engine** — just change `--engine` / `--model`. The
@@ -128,15 +200,20 @@ The full list of logical signals and what each drives is in
 | `GET /api/probes` | recent probe summaries |
 | `GET /api/probe/tail?id=P<n>` | the live text tail of one probe |
 | `POST /api/probe` `{"kind":"fast|med|long","burst":n}` | inject probe(s) |
+| `GET /api/replay` | replay state (only in `--replay` mode) |
+| `POST /api/replay` `{"action":"toggle|play|pause"}` / `{"speed":n}` / `{"frac":0..1}` / `{"ts":epoch}` | transport controls (replay mode) |
 
 ## Files
 
 ```
-server.py            the monitor: /metrics poller + aggregate + probe injector (stdlib only)
-live.html            the dashboard
+server.py            the monitor: /metrics poller + aggregate + probe injector +
+                     trace recorder & replay engine (stdlib only)
+live.html            the dashboard (incl. the replay transport + walkthrough card)
 live.js              the four live canvas panels + chips + bubble strip + probe table
+                     + transport + step-by-step walkthrough
 style.css            dark theme
 assets/demo.gif      the demo capture embedded above (engine label masked)
 metrics.example.json template metric-name mapping (SGLang defaults)
+traces/sample.jsonl  ~45 s recorded trace (engine address scrubbed) — try --replay on it
 book/                the design & implementation book
 ```

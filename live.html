@@ -43,16 +43,48 @@
 
 <header>
   <div>
-    <h1>Live pipeline bubbles <span class="tag">real engine · /metrics @ 2 Hz</span></h1>
+    <h1>Live pipeline bubbles <span class="tag" id="modeTag">real engine · /metrics @ 2 Hz</span></h1>
     <p class="engine" id="engineLabel">connecting…</p>
   </div>
   <div class="controls">
-    <button id="btnProbe" class="primary">+ probe</button>
-    <button id="btnBurst" title="four medium probes at once — fills the 4-slot batch and the queue">burst ×4</button>
-    <button id="btnLong" title="~1.6k-token prompt, 96 output tokens">long probe</button>
+    <span id="probeBtns">
+      <button id="btnProbe" class="primary">+ probe</button>
+      <button id="btnBurst" title="four medium probes at once — fills the 4-slot batch and the queue">burst ×4</button>
+      <button id="btnLong" title="~1.6k-token prompt, 96 output tokens">long probe</button>
+    </span>
+    <span class="ctrl" id="recBadge" hidden><span style="color:#ef4444">●</span> REC <span id="recFile" style="color:#5b6778"></span></span>
     <span class="ctrl"><span id="liveDot" style="color:#ef4444">●</span> <span id="liveState">connecting</span></span>
   </div>
 </header>
+
+<div class="transport" id="transport" hidden>
+  <button id="btnPlay" class="primary" title="play / pause">⏸</button>
+  <button id="btnBack" title="back 60 s">« 60s</button>
+  <button id="btnFwd" title="forward 60 s">60s »</button>
+  <span class="speeds" id="speeds">
+    <button data-speed="1" class="on">1×</button>
+    <button data-speed="2">2×</button>
+    <button data-speed="4">4×</button>
+    <button data-speed="16">16×</button>
+    <button data-speed="64">64×</button>
+  </span>
+  <div class="scrub" id="scrub" title="drag to seek"><div class="scrub-fill" id="scrubFill"></div></div>
+  <span class="ctrl" id="repTime">—</span>
+  <button id="btnWalk" title="guided walkthrough: what the scheduler is doing, step by step">how it works</button>
+</div>
+
+<div class="panel step-card" id="stepCard" hidden>
+  <div class="panel-head">
+    <h2 id="stepTitle">Walkthrough</h2>
+    <span class="hint" id="stepCount"></span>
+    <span class="grow"></span>
+    <label class="step-auto" title="keep playing at 1× and the steps advance on their own"><input type="checkbox" id="stepAuto"> auto-play</label>
+    <button id="stepPrev" title="previous step">«</button>
+    <button id="stepNext" title="next step">»</button>
+    <button id="stepClose" title="close walkthrough">✕</button>
+  </div>
+  <p class="step-body" id="stepBody"></p>
+</div>
 
 <p class="blurb" id="blurb">Live view of a <b>SGLang scheduler</b>. Engine-level gauges arrive every 0.5&nbsp;s; the “probe” buttons send small synthetic requests so you can follow a <i>named</i> request through queue&nbsp;→&nbsp;prefill&nbsp;→&nbsp;decode in real time.</p>
 
@@ -143,7 +175,7 @@
 </div>
 
 <footer>
-  Source: SGLang <code>sglang:*</code> gauges from <span id="srcHost">…</span>/metrics (0.5 s poll, read-only).
+  <span id="srcNote">Source: SGLang <code>sglang:*</code> gauges from <span id="srcHost">…</span>/metrics (0.5 s poll, read-only).</span>
   TP-rank duplicate series are collapsed (max); label-split series (streaming vs not) are summed.
   The engine exposes no per-request state over HTTP — in-flight traffic is seen only as engine-level gauges; probes are the per-request layer.
 </footer>

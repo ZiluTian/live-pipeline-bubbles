@@ -3,3 +3,7 @@ __pycache__/
 # user-specific metric mappings (the example stays tracked)
 metrics.*.json
 !metrics.example.json
+# recorded traces (may contain your engine address; keep them local)
+traces/*
+*.jsonl
+!traces/sample.jsonl

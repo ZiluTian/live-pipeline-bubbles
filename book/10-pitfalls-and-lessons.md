@@ -141,6 +141,25 @@ point and history tail under the lock (Chapter 4).
 *"a point is born complete"* — beats any fine-grained scheme for
 correctness *and* readability.
 
+## 12. `deque` has no slicing
+
+**Symptom.** The first time a probe ran, every poll with `running > 0` died
+with `TypeError: sequence index must be integer, not 'slice'` — and the trace
+being recorded in the same session went *quiet exactly where the activity
+was*, which was worse than the crash itself: a hole shaped like the event you
+were trying to capture.
+**Root cause.** A "micro-optimization" changed the ③ lookback from
+`list(prior)[-21:-1]` to `prior[-21:-1]`, assuming `deque` slices like
+`list`. It only supports *integer* indexing; a slice raises.
+**Fix.** `(prior if isinstance(prior, list) else list(prior))[-21:-1]` — the
+`list()` of a 2,400-slot deque is a C-level pointer copy, negligible at 2 Hz,
+while a recorded list slices directly.
+**Lesson.** Two parts. First: "obviously cheap" standard-library idioms are
+the ones to test against the *actual* container type, not the mental model.
+Second: when a recording has a suspiciously quiet stretch, check the
+recorder's stderr before trusting the data — the gap was in the pipeline, not
+in the engine.
+
 ## Invariants we keep testing against
 
 These four checks (Chapter 5) have caught every aggregation bug so far, and

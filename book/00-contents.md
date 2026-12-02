@@ -12,8 +12,9 @@ You've built or run an LLM serving stack (SGLang, vLLM, or similar) and you want
 to **watch it live** — see the requests actually in flight, where they're
 waiting, how full the KV cache is, what prefill/decode throughput looks like —
 without adding instrumentation to the engine or standing up a full Prometheus/Grafana
-stack. This is the story of a ~600-line, zero-dependency Python server that does
-exactly that, and the reasoning behind it.
+stack. This is the story of a ~1,100-line, zero-dependency Python server that does
+exactly that — live, and in offline replay of recorded sessions — and the
+reasoning behind it.
 
 If you only skim one thing, read **Chapter 2** (what the engine really exposes)
 and **Chapter 10** (the mistakes that shaped the design).
@@ -32,13 +33,13 @@ how to adapt for other engines (Chapter 9).
 | [01](01-what-we-are-monitoring.md) | What we're monitoring | Prefill vs decode, continuous batching, the mixed pass, why 2 GPUs serve 4 requests, KV cache, the six "bubbles", and the blind spot: gaps between requests (tool-call waits the engine can't see). |
 | [02](02-what-the-engine-tells-us.md) | What the engine actually tells us | Gauges vs counters vs histograms, TP-rank duplication, label-split series, counter tick semantics, and the per-request gap. |
 | [03](03-design-decisions.md) | Design decisions | Why a local poller + `ThreadingHTTPServer`, why stdlib-only, measured-vs-inferred, and the probe strategy. |
-| [04](04-architecture.md) | Architecture | The `LiveMonitor` class, the thread model, the lock, data flow, the snapshot, and the HTTP handler. |
+| [04](04-architecture.md) | Architecture | The `LiveMonitor` class, the thread model, the lock, data flow, the snapshot, the HTTP handler, and record & replay (offline mode). |
 | [05](05-metric-aggregation.md) | Metric aggregation | Parsing Prometheus text, collapsing rank-duplicates, summing label splits, histogram buckets, counter deltas with reset detection, and the logical-name abstraction. |
 | [06](06-bubble-detection.md) | Bubble detection | The ①–⑥ rules, thresholds, and why ③ is inferred. |
 | [07](07-probe-layer.md) | The probe layer | Why probes exist, SSE streaming, reasoning models, TTFT/ITL/E2E math, caps, and the live tail. |
-| [08](08-the-dashboard.md) | The dashboard | The four canvas panels, chips, bubble strip, probe table + tail, and the drawing choices (log scale, stacked KV, prompt-as-spike). |
+| [08](08-the-dashboard.md) | The dashboard | The four canvas panels, chips, bubble strip, probe table + tail, the replay transport (play/pause, ±60 s, 1×–64×, scrub), the step-by-step scheduling walkthrough, and the drawing choices (log scale, stacked KV, prompt-as-spike). |
 | [09](09-portability.md) | Portability | Pointing it at another model/host, the logical-signal contract, the `--metrics` mapping, and graceful degradation. |
-| [10](10-pitfalls-and-lessons.md) | Pitfalls & lessons | Every bug that mattered, and the design choices each one forced. |
+| [10](10-pitfalls-and-lessons.md) | Pitfalls & lessons | Every bug that mattered — including a `deque` that doesn't slice — and the design choices each one forced. |
 
 ## A note on honesty
 

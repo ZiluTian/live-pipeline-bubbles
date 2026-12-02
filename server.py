@@ -2,7 +2,7 @@
 """
 server.py — live pipeline-bubble monitor for a running LLM inference engine.
 
-What it does
+Online mode
   * polls the engine's /metrics every N seconds (read-only, no impact on serving)
   * aggregates TP-rank duplicate series (take max) and sums label-split series
     (e.g. is_streaming) so every value is engine-level
@@ -10,6 +10,13 @@ What it does
   * serves a live dashboard (live.html) on http://<host>:<port>
   * can inject small synthetic "probe" requests (POST /api/probe) so you can
     watch a *named* request move through queue -> prefill -> decode in real time
+  * --record TRACE.jsonl  appends every raw /metrics dump to a trace file, so a
+    session can be replayed later, offline
+
+Offline mode (replay)
+  * --replay TRACE.jsonl  replays a recorded trace through the *same* pipeline
+    (no engine needed). The dashboard becomes a transport: play/pause, speed
+    (1x..64x), ±60 s skips, and a scrub bar. Probes are disabled in replay.
 
 No third-party dependencies (Python 3 stdlib only).
 
@@ -17,6 +24,8 @@ Point it at any engine:
     py server.py --engine http://YOUR-HOST:PORT            # SGLang / any /metrics engine
     py server.py --engine http://h:30000 --model my-model  # pin the probe model
     py server.py --metrics metrics.vllm.json --port 9000   # remap metric names for other engines
+    py server.py --engine http://h:30000 --record traces/s1.jsonl   # record a session
+    py server.py --replay traces/s1.jsonl --speed 4                    # replay it (4x)
 
 Environment:
     SGLANG_BASE_URL  (or ENGINE_BASE_URL)  default engine base URL if --engine is not given
@@ -27,6 +36,7 @@ signal to that engine's Prometheus metric name — see metrics.example.json.
 """
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -40,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 POLL = 0.5                 # default seconds between /metrics polls
 HISTORY_MAX = 2400         # ~20 min at 2 Hz
-LINE_RE = re.compile(r'^([a-zA-Z_:][\w:]*)(?:\{(.*)\})? (-?[\d.eE+]+|nan)$')
+LINE_RE = re.compile(r'^([a-zA-Z_:][\w:]*)(?:\{(.*)\})? ([-]?[\d.eE+]+|nan)$')
 RANK_LABELS = {'tp_rank', 'pp_rank', 'moe_ep_rank', 'dp_rank', 'pid'}
 
 # ---------------------------------------------------------------------------
@@ -183,8 +193,57 @@ def _le_from_labels(canon):
     return None
 
 
+class ReplaySource:
+    """A recorded trace: JSONL of raw /metrics dumps (+ one session header).
+
+    Line 1 (type "session"): {"ts", "engine", "model_id", "server_info"}
+    Then one per poll:        {"ts": <poll epoch>, "type": "metrics", "text": <raw /metrics>}
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.engine = '(trace)'
+        self.model_id = None
+        self.server_info = {}
+        self.records = []   # (ts, byte_offset)
+        fh = open(path, 'rb')
+        offset = 0
+        for raw in fh:
+            if raw.strip():
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    if obj.get('type') == 'session':
+                        self.engine = obj.get('engine') or self.engine
+                        self.model_id = obj.get('model_id')
+                        si = obj.get('server_info')
+                        if isinstance(si, dict):
+                            self.server_info = si
+                    elif obj.get('type') == 'metrics' and 'ts' in obj and 'text' in obj:
+                        self.records.append((float(obj['ts']), offset))
+            offset += len(raw)
+        fh.close()
+        if not self.records:
+            raise ValueError('no metrics records in ' + path)
+        self.total = len(self.records)
+        self.ts_list = [t for t, _ in self.records]
+        self.start_ts = self.ts_list[0]
+        self.end_ts = self.ts_list[-1]
+        self.fh = open(path, 'rb')
+
+    def read_text(self, i):
+        """(ts, raw metrics text) for record i."""
+        ts, off = self.records[i]
+        self.fh.seek(off)
+        obj = json.loads(self.fh.readline())
+        return ts, obj.get('text', '')
+
+
 class LiveMonitor:
-    def __init__(self, engine_base, http_port, model_id=None, poll=POLL):
+    def __init__(self, engine_base, http_port, model_id=None, poll=POLL,
+                 replay=None, speed=1.0, record_path=None):
         self.engine_base = engine_base.rstrip('/')
         self.http_port = http_port
         self.poll = poll
@@ -203,6 +262,22 @@ class LiveMonitor:
         self.probe_order = deque(maxlen=30)
         self.probe_seq = 0
         self._poll_thread = None
+        # recording (live mode)
+        self.record_path = record_path
+        self._rec_fh = None
+        # replay (offline mode)
+        self.replay = replay
+        self.replay_points = []
+        self.replay_ready = False
+        self._steps = []           # guided-walkthrough steps (replay only)
+        if replay:
+            self._rp_total = replay.total
+            self._rp_ts = replay.ts_list
+            self._rp_cursor = 0          # number of records "played"
+            self._rp_playing = True
+            self._rp_speed = max(0.25, min(64.0, float(speed)))
+            self._rp_anchor_wall = time.time()
+            self._rp_anchor_ts = replay.ts_list[0]
 
     # ---------------- engine info ----------------
 
@@ -235,41 +310,17 @@ class LiveMonitor:
             except Exception as e:
                 print(f'[server] /v1/models unavailable (probes may need --model): {e!r}', file=sys.stderr)
 
-    # ---------------- metrics poll ----------------
+    # ---------------- metrics ingest (shared by live poll & replay) ----------------
 
-    def _poll(self):
-        try:
-            text = fetch(self.engine_base + '/metrics', timeout=6)
-            series = _parse_collapsed(text)
-            gauges, buckets = aggregate(series)
-            now = time.time()
-            with self.lock:
-                prev_c = self.last_counters
-                prev_h = self.last_hist
-                self.last_counters = gauges
-                self.last_hist = {
-                    name: (buckets.get(name, [])) for name in HIST_NAMES
-                }
-                self.gauges = gauges
-                self.buckets = buckets
-                point = self._make_point(now, prev_c, prev_h)
-                self._flag_point(point)
-                self.history.append(point)
-                self.last_poll_ok = True
-                self.last_poll_at = now
-        except Exception as e:
-            with self.lock:
-                self.last_poll_ok = False
-            print(f'[server] metrics poll failed: {e!r}', file=sys.stderr)
-
-    def _make_point(self, now, prev_c, prev_h):
-        g = self.gauges
+    def _make_point(self, now, gauges, prev_c, prev_h, prev_ts=None):
+        g = gauges
 
         def G(logical):
             return g.get(LOGICAL[logical][0])
 
+        if prev_ts is None:
+            prev_ts = self.history[-1]['ts'] if self.history else None
         dt = None
-        prev_ts = self.history[-1]['ts'] if self.history else None
         win = {}
         if prev_c is not None and prev_ts:
             dt = now - prev_ts
@@ -326,8 +377,10 @@ class LiveMonitor:
             **win,
         }
 
-    def _flag_point(self, point):
+    def _flag_point(self, point, prior=None):
         """Bubble flags for a history point (b3 needs a lookback over history)."""
+        if prior is None:
+            prior = self.history
         info = self.server_info
         chunk = info.get('chunk_prefill') or 4096
         running = point.get('running') or 0
@@ -342,7 +395,9 @@ class LiveMonitor:
         point['b6'] = running > 0 and (decode_rate is None or decode_rate < 150)
         point['b3'] = False
         if running > 0:
-            recent = list(self.history)[-21:-1]  # ~10 s before `point`
+            # deque has no slicing: materialize (C-level, cheap) then slice the
+            # ~10 s before `point`. Replay passes a list, which slices directly.
+            recent = (prior if isinstance(prior, list) else list(prior))[-21:-1]
             dr = [p.get('decodeRate') for p in recent if p.get('decodeRate') is not None]
             pr = [p.get('promptTokRate') for p in recent if p.get('promptTokRate')]
             if len(dr) >= 10 and sum(dr) / len(dr) > 250 and not pr:
@@ -368,6 +423,293 @@ class LiveMonitor:
         }
         return out, notes
 
+    def _ingest(self, text, now):
+        """Live-mode ingest: parse -> aggregate -> point -> history (all under lock)."""
+        series = _parse_collapsed(text)
+        gauges, buckets = aggregate(series)
+        with self.lock:
+            prev_c = self.last_counters
+            prev_h = self.last_hist
+            self.last_counters = gauges
+            self.last_hist = {name: buckets.get(name, []) for name in HIST_NAMES}
+            self.gauges = gauges
+            self.buckets = buckets
+            point = self._make_point(now, gauges, prev_c, prev_h)
+            self._flag_point(point)
+            self.history.append(point)
+            self.last_poll_ok = True
+            self.last_poll_at = now
+
+    # ---------------- metrics poll (live mode) ----------------
+
+    def _poll(self):
+        try:
+            text = fetch(self.engine_base + '/metrics', timeout=6)
+            now = time.time()
+            self._ingest(text, now)
+            if self._rec_fh is not None:
+                try:
+                    self._rec_fh.write(json.dumps(
+                        {'ts': now, 'type': 'metrics', 'text': text}) + '\n')
+                    self._rec_fh.flush()
+                except OSError as e:
+                    print(f'[record] write failed: {e!r}', file=sys.stderr)
+        except Exception as e:
+            with self.lock:
+                self.last_poll_ok = False
+            print(f'[server] metrics poll failed: {e!r}', file=sys.stderr)
+
+    # ---------------- replay (offline mode) ----------------
+
+    def _replay_load(self):
+        """Pre-ingest the whole trace into a points array (O(n), no clock)."""
+        src = self.replay
+        pts = []
+        prev_c = None
+        prev_h = None
+        for i in range(src.total):
+            ts, text = src.read_text(i)
+            series = _parse_collapsed(text)
+            gauges, buckets = aggregate(series)
+            point = self._make_point(ts, gauges, prev_c, prev_h,
+                                     prev_ts=pts[-1]['ts'] if pts else None)
+            self._flag_point(point, prior=pts)
+            pts.append(point)
+            prev_c = gauges
+            prev_h = {name: buckets.get(name, []) for name in HIST_NAMES}
+        with self.lock:
+            self.replay_points = pts
+            self._steps = self._detect_steps(pts)
+            self.replay_ready = True
+
+    # ---------------- guided walkthrough (replay only) ----------------
+
+    def _detect_steps(self, pts):
+        """Turn the recorded points into a step-by-step account of what the
+        scheduler did. Walks the timeline phase by phase and emits
+        {kind, start, end, stats} steps: idle stretches, arrivals, queueing,
+        admissions, steady decode, completions, and retractions. The UI
+        narrates them in order. Robust to both clean bursts and a busy
+        shared engine."""
+        n = len(pts)
+        if n < 10:
+            return []
+        info = self.server_info
+        total = info.get('kv_total') or (pts[-1].get('kvTotal') or 0)
+
+        def run(i):  return pts[i].get('running') or 0
+        def que(i):  return pts[i].get('queue') or 0
+        def retr(i): return pts[i].get('retractedDelta') or 0
+        def ts(i):   return pts[i]['ts']
+
+        def stats(a, b, kind, extra):
+            a, b = a, min(b, n - 1)
+            sl = pts[a:b + 1]
+            st = dict(extra or {})
+            if kind == 'idle':
+                occ = min(total or 1, (pts[b].get('kvUsed') or 0) + (pts[b].get('kvEvict') or 0))
+                st.update(occ=occ, total=total, dur=round(ts(b) - ts(a), 1))
+            elif kind in ('completion', 'retraction'):
+                st['tok'] = round(max((p.get('promptTokRate') or 0) for p in sl))
+                st['run'] = int(max((p.get('running') or 0) for p in sl))
+            elif kind in ('arrival', 'admission'):
+                st['run'] = int(max((p.get('running') or 0) for p in sl))
+            elif kind == 'queued':
+                st['qmax'] = int(max((p.get('queue') or 0) for p in sl))
+                st['dur'] = round(ts(b) - ts(a), 1)
+            elif kind == 'decode':
+                runs = [p.get('running') or 0 for p in sl]
+                rates = [p.get('decodeRate') for p in sl if p.get('decodeRate')]
+                st['n'] = int(round(sum(runs) / len(runs))) if runs else 0
+                st['rate'] = round(sum(rates) / len(rates)) if rates else None
+            return st
+
+        steps = []
+
+        def add(a, b, kind, extra):
+            if b <= a:
+                return None
+            b = min(b, n - 1)
+            steps.append({'kind': kind, 'start': ts(a), 'end': ts(b),
+                          'stats': stats(a, b, kind, extra)})
+            return steps[-1]
+
+        # --- active runs: maximal ranges where running > 0 --------------
+        runs = []
+        i = 0
+        while i < n:
+            if run(i) > 0:
+                j = i
+                while j < n and run(j) > 0:
+                    j += 1
+                runs.append((i, j))          # [i, j)
+                i = j
+            else:
+                i += 1
+
+        # --- event points inside the trace (running / queue transitions) -
+        events = []   # (idx, kind, extra)
+        for k in range(1, n):
+            r, q, pr, pq = run(k), que(k), run(k - 1), que(k - 1)
+            if pr == 0 and r > 0:
+                events.append((k, 'arrival', {'n': int(r)}))
+            elif pr > 0 and r < pr:
+                events.append((k, 'retraction' if retr(k) > 0 else 'completion',
+                               {'n': int(pr - r)}))
+            elif pr > 0 and r > pr:
+                events.append((k, 'admission', {'n': int(r - pr)}))
+            if pq == 0 and q > 0:
+                events.append((k, 'queued', {'q': int(q)}))
+            elif pq > 0 and q == 0:
+                events.append((k, 'drain', {}))
+
+        def events_in(a, b):
+            return [(k, kd, ex) for (k, kd, ex) in events if a <= k < b]
+
+        for (a, b) in runs:
+            evs = [(k, kd, ex) for (k, kd, ex) in events_in(a, b) if k > a]
+            # opening of the run: it started from idle (maximal run). If
+            # requests were already queued, the beat is an admission, not an arrival.
+            head_kind = 'admission' if (a > 0 and que(a - 1) > 0) else 'arrival'
+            head_end = evs[0][0] if evs else b - 1
+            add(a, head_end, head_kind, {'n': int(run(a))})
+            # interior events, in order; decode fills the quiet gaps between them
+            anchor = a + 1
+            for (k, kd, ex) in evs:
+                if kd == 'drain':
+                    continue
+                if kd == 'queued':
+                    # the queued window lasts until the next drain/leaving the run
+                    dend = b
+                    for (k2, kd2, _) in evs:
+                        if k2 > k and kd2 == 'drain':
+                            dend = k2
+                            break
+                    add(k, dend, 'queued', ex)
+                    anchor = dend
+                    continue
+                # quiet decode stretch before this event
+                if ts(k) - ts(anchor) >= 4.0 and run(anchor) > 0:
+                    add(anchor, k, 'decode', None)
+                # beat window: a couple of points past the event, clamped to
+                # the trace end (never back into this run's own tail) — the
+                # completion counter jump typically lands *after* the running
+                # count already dropped, so a few post-event points matter
+                add(k, min(k + 2, n - 1), kd, ex)
+                anchor = k + 1
+            # trailing decode to the end of the run
+            if anchor < b and ts(b - 1) - ts(anchor) >= 4.0 and run(anchor) > 0:
+                add(anchor, b - 1, 'decode', None)
+
+        # --- idle stretches (running == 0 and queue == 0) ---------------
+        i = 0
+        while i < n:
+            if run(i) == 0 and que(i) == 0:
+                j = i
+                while j < n and run(j) == 0 and que(j) == 0:
+                    j += 1
+                if ts(j - 1) - ts(i) >= 3.0:
+                    add(i, j - 1, 'idle', None)
+                i = j
+            else:
+                i += 1
+
+        steps.sort(key=lambda s: s['start'])
+        # drop short filler blips, but never the story beats themselves:
+        # a 0.5 s arrival/completion is still a beat worth narrating
+        filler = ('decode', 'idle')
+        steps = [s for j, s in enumerate(steps)
+                 if j in (0, len(steps) - 1) or s['kind'] not in filler
+                 or (s['end'] - s['start']) >= 1.5]
+        # a very busy trace can produce a long beat list; keep the most
+        # story-worthy 60 (arrivals/queues/retractions first, then duration)
+        if len(steps) > 60:
+            prio = {'arrival': 3, 'queued': 3, 'retraction': 3, 'idle': 2,
+                    'admission': 1, 'decode': 1, 'completion': 1}
+            steps.sort(key=lambda s: (prio.get(s['kind'], 0), s['end'] - s['start']),
+                       reverse=True)
+            steps = steps[:60]
+            steps.sort(key=lambda s: s['start'])
+        return steps
+
+    def _replay_pump(self):
+        """Advance the playback cursor on the recorded clock."""
+        while True:
+            time.sleep(0.1)
+            with self.lock:
+                if not self.replay_ready or not self._rp_playing:
+                    continue
+                if self._rp_cursor >= self._rp_total:
+                    self._rp_playing = False
+                    continue
+                wall = time.time()
+                t_max = self._rp_anchor_ts + (wall - self._rp_anchor_wall) * self._rp_speed
+                i = bisect.bisect_right(self._rp_ts, t_max)
+                if i > self._rp_cursor:
+                    self._rp_cursor = i
+                if self._rp_cursor >= self._rp_total:
+                    self._rp_playing = False
+
+    def _replay_state_locked(self):
+        total = self._rp_total
+        ts_list = self._rp_ts
+        cursor = min(self._rp_cursor, total)
+        ts = ts_list[cursor - 1] if cursor > 0 else (ts_list[0] if total else None)
+        start, end = (ts_list[0], ts_list[-1]) if total else (None, None)
+        frac = 0.0
+        if total > 1 and ts is not None:
+            frac = max(0.0, min(1.0, (ts - start) / max(1e-9, end - start)))
+        return {
+            'ready': self.replay_ready,
+            'playing': self._rp_playing,
+            'ended': total > 0 and cursor >= total and not self._rp_playing,
+            'speed': self._rp_speed,
+            'cursor': cursor, 'total': total,
+            'ts': ts, 'start_ts': start, 'end_ts': end, 'pos_frac': frac,
+            'steps': self._steps,
+        }
+
+    def replay_state(self):
+        with self.lock:
+            return self._replay_state_locked()
+
+    def replay_control(self, action, speed=None, frac=None, ts=None):
+        if not self.replay:
+            return {'error': 'not in replay mode'}
+        with self.lock:
+            total = self._rp_total
+            ts_list = self._rp_ts
+            if action in ('play', 'pause', 'toggle'):
+                if action == 'toggle':
+                    action = 'pause' if self._rp_playing else 'play'
+                if action == 'play':
+                    if self._rp_cursor >= total:
+                        self._rp_cursor = 0          # restart from the top
+                    self._rp_anchor_wall = time.time()
+                    self._rp_anchor_ts = ts_list[min(self._rp_cursor, total - 1)]
+                    self._rp_playing = True
+                else:
+                    self._rp_playing = False
+            if speed is not None:
+                new = max(0.25, min(64.0, float(speed)))
+                if new != self._rp_speed:
+                    cur = ts_list[self._rp_cursor - 1] if self._rp_cursor > 0 else ts_list[0]
+                    self._rp_speed = new
+                    self._rp_anchor_wall = time.time()
+                    self._rp_anchor_ts = cur          # keep current replay time fixed
+            if frac is not None or ts is not None:
+                if ts is not None:
+                    idx = min(bisect.bisect_left(ts_list, float(ts)), total - 1)
+                else:
+                    f = max(0.0, min(1.0, float(frac)))
+                    idx = int(round(f * (total - 1))) if total > 1 else 0
+                self._rp_cursor = idx + 1
+                self._rp_anchor_wall = time.time()
+                self._rp_anchor_ts = ts_list[idx]
+                if self._rp_cursor >= total:
+                    self._rp_playing = False
+            return self._replay_state_locked()
+
     # ---------------- probes (synthetic requests) ----------------
 
     _SENTENCE = 'The quick brown fox jumps over the lazy dog. '
@@ -382,6 +724,8 @@ class LiveMonitor:
                            self._SENTENCE * 65), 'max_tokens': 192}   # ~710 tokens
 
     def start_probe(self, kind='med', burst=1):
+        if self.replay:
+            return None, 'replay mode: probes are disabled (a trace has no engine to talk to)'
         kind = kind if kind in ('fast', 'med', 'long') else 'med'
         burst = max(1, min(int(burst), 8))
         active = sum(1 for p in self.probes.values() if p['status'] in ('waiting', 'streaming'))
@@ -499,6 +843,32 @@ class LiveMonitor:
     # ---------------- snapshot for the UI ----------------
 
     def snapshot(self):
+        if self.replay:
+            with self.lock:
+                st = self._replay_state_locked()
+                ready = self.replay_ready
+                cursor = st['cursor']
+                pts = self.replay_points
+            if ready and cursor > 0:
+                point = pts[cursor - 1]
+                hist = pts[max(0, cursor - 240):cursor]
+                bubbles, notes = self.bubbles(point)
+            else:
+                point, hist, bubbles, notes = {}, [], None, None
+            return {
+                'mode': 'replay',
+                'engine': self.engine_base,
+                'server_info': self.server_info,
+                'model_id': self.model_id,
+                'poll': {'interval': self.poll, 'ok': True, 'stale_ms': 0},
+                'now': dict(point) if point else {},
+                'bubbles': bubbles,
+                'bubble_notes': notes,
+                'history': [dict(h) for h in hist],
+                'probes': [],
+                'replay': st,
+                'record': None,
+            }
         with self.lock:
             point = self.history[-1] if self.history else None
             point = dict(point) if point else {}
@@ -509,6 +879,7 @@ class LiveMonitor:
             if point:
                 bubbles, notes = self.bubbles(point)
             return {
+                'mode': 'live',
                 'engine': self.engine_base,
                 'server_info': self.server_info,
                 'model_id': self.model_id,
@@ -522,6 +893,9 @@ class LiveMonitor:
                 'bubble_notes': notes,
                 'history': hist,
                 'probes': probes,
+                'replay': None,
+                'record': ({'active': self._rec_fh is not None, 'path': self.record_path}
+                           if self.record_path else None),
             }
 
     # ---------------- HTTP ----------------
@@ -581,29 +955,65 @@ class LiveMonitor:
                         self.end_headers()
                         return
                     self._json(t)
+                elif p == '/api/replay':
+                    self._json({'replay': mon.replay_state()})
                 else:
                     self.send_response(404)
                     self.end_headers()
 
             def do_POST(self):
-                if self.path.split('?', 1)[0] != '/api/probe':
+                p = self.path.split('?', 1)[0]
+                if p == '/api/probe':
+                    n = int(self.headers.get('Content-Length') or 0)
+                    try:
+                        req = json.loads(self.rfile.read(n) or b'{}')
+                    except ValueError:
+                        req = {}
+                    kind = req.get('kind', 'med')
+                    burst = int(req.get('burst', 1))
+                    made, err = mon.start_probe(kind=kind, burst=burst)
+                    self._json({'ids': made, 'error': err}, code=200 if made else 409)
+                elif p == '/api/replay':
+                    n = int(self.headers.get('Content-Length') or 0)
+                    try:
+                        req = json.loads(self.rfile.read(n) or b'{}')
+                    except ValueError:
+                        req = {}
+                    st = mon.replay_control(
+                        req.get('action') or 'toggle',
+                        speed=req.get('speed'), frac=req.get('frac'), ts=req.get('ts'))
+                    if st.get('error'):
+                        self._json({'replay': None, 'error': st['error']}, code=409)
+                    else:
+                        self._json({'replay': st})
+                else:
                     self.send_response(404)
                     self.end_headers()
-                    return
-                n = int(self.headers.get('Content-Length') or 0)
-                try:
-                    req = json.loads(self.rfile.read(n) or b'{}')
-                except ValueError:
-                    req = {}
-                kind = req.get('kind', 'med')
-                burst = int(req.get('burst', 1))
-                made, err = mon.start_probe(kind=kind, burst=burst)
-                self._json({'ids': made, 'error': err}, code=200 if made else 409)
 
         return Handler
 
+    # ---------------- startup ----------------
+
     def start(self):
+        if self.replay:
+            threading.Thread(target=self._replay_load, daemon=True).start()
+            threading.Thread(target=self._replay_pump, daemon=True).start()
+            return
         self.refresh_server_info()
+        if self.record_path:
+            try:
+                self._rec_fh = open(self.record_path, 'a', encoding='utf-8')
+                self._rec_fh.write(json.dumps({
+                    'ts': time.time(), 'type': 'session',
+                    'engine': self.engine_base,
+                    'model_id': self.model_id,
+                    'server_info': self.server_info,
+                }) + '\n')
+                self._rec_fh.flush()
+                print('[record] trace -> ' + self.record_path)
+            except OSError as e:
+                print(f'[record] cannot open {self.record_path}: {e!r}', file=sys.stderr)
+                self._rec_fh = None
         t = threading.Thread(target=self._poll_loop, daemon=True)
         t.start()
         self._poll_thread = t
@@ -629,15 +1039,41 @@ def main():
     ap.add_argument('--poll', type=float, default=POLL, help='seconds between /metrics polls (default 0.5)')
     ap.add_argument('--metrics', default=None,
                     help='JSON file mapping logical metric names -> engine metric names (for non-SGLang engines)')
+    ap.add_argument('--record', default=None, metavar='PATH',
+                    help='live mode: append every raw /metrics dump to a JSONL trace file')
+    ap.add_argument('--replay', dest='replay', default=None, metavar='TRACE',
+                    help='offline mode: replay a recorded trace instead of polling an engine')
+    ap.add_argument('--speed', type=float, default=1.0,
+                    help='replay speed multiplier: 1 = real time (default); 2, 4, 16, ...')
     args = ap.parse_args()
 
+    if args.replay and args.record:
+        print('--replay and --record are mutually exclusive', file=sys.stderr)
+        sys.exit(2)
     if args.metrics:
         load_metrics_override(args.metrics)
 
     root = os.path.dirname(os.path.abspath(__file__))
-    mon = LiveMonitor(args.engine, args.port, model_id=args.model, poll=args.poll)
+    if args.replay:
+        try:
+            src = ReplaySource(args.replay)
+        except (OSError, ValueError) as e:
+            print(f'[replay] cannot open trace: {e!r}', file=sys.stderr)
+            sys.exit(2)
+        mon = LiveMonitor(src.engine, args.port, model_id=src.model_id, poll=args.poll,
+                          replay=src, speed=args.speed)
+        mon.server_info = src.server_info
+        mon.model_id = src.model_id
+        dur = src.end_ts - src.start_ts
+        when = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(src.start_ts))
+        print(f'[replay] trace {args.replay}: {src.total} records, {dur:.0f} s '
+              f'({when} -> +{dur:.0f} s), speed {mon._rp_speed}x')
+        print(f'[replay] recorded engine: {src.engine} · model: {src.model_id}')
+    else:
+        mon = LiveMonitor(args.engine, args.port, model_id=args.model, poll=args.poll,
+                          record_path=args.record)
     httpd = ThreadingHTTPServer((args.host, args.port), mon.make_handler(root))
-    print(f'[live] serving http://{args.host}:{args.port}  (engine {args.engine})')
+    print(f'[live] serving http://{args.host}:{args.port}  (engine {mon.engine_base})')
     print(f'[live] model: {args.model or "(auto)"}   poll every {args.poll}s')
     mon.start()
     try:
