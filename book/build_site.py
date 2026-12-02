@@ -296,9 +296,13 @@ def build_index(front_md):
     toc_blocks = chr(10).join(toc)
 
     total_min = 0  # filled in after chapters are read
+    # css_root='.' — the index sits at the site root, so assets are beside it.
+    # ('..' would escape the subpath when the site is served from
+    # /<repo>/, e.g. GitHub Pages.)
     doc = head('Pipeline Bubbles — Design & Implementation',
                'How an LLM inference engine schedules its work — prefill, decode, the KV cache, '
-               'retraction — and the ~1,100-line monitor built to show it, pass by pass.')
+               'retraction — and the ~1,100-line monitor built to show it, pass by pass.',
+               css_root='.')
     doc += f'''<body>
 <div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
 <header class="topbar">
