@@ -2,21 +2,28 @@
 """
 server.py — live pipeline-bubble monitor for a running LLM inference engine.
 
-Online mode
+Online mode (/live)
   * polls the engine's /metrics every N seconds (read-only, no impact on serving)
   * aggregates TP-rank duplicate series (take max) and sums label-split series
     (e.g. is_streaming) so every value is engine-level
   * derives per-window rates/averages from counter & histogram deltas
-  * serves a live dashboard (live.html) on http://<host>:<port>
+  * serves the live dashboard on http://<host>:<port>/live
   * can inject small synthetic "probe" requests (POST /api/probe) so you can
     watch a *named* request move through queue -> prefill -> decode in real time
   * --record TRACE.jsonl  appends every raw /metrics dump to a trace file, so a
     session can be replayed later, offline
 
-Offline mode (replay)
+Offline mode (/replay)
   * --replay TRACE.jsonl  replays a recorded trace through the *same* pipeline
     (no engine needed). The dashboard becomes a transport: play/pause, speed
     (1x..64x), ±60 s skips, and a scrub bar. Probes are disabled in replay.
+  * a "how it works" walkthrough narrates the scheduling story step by step
+    (arrivals, queueing, admissions, completions, steady decode, idle).
+
+One process can run both modes at once:
+    py server.py --engine http://h:30000 --replay traces/s1.jsonl
+    -> /live (the engine) and /replay (the trace) side by side;
+    / picks between the two. --no-engine disables the live half.
 
 No third-party dependencies (Python 3 stdlib only).
 
@@ -25,7 +32,8 @@ Point it at any engine:
     py server.py --engine http://h:30000 --model my-model  # pin the probe model
     py server.py --metrics metrics.vllm.json --port 9000   # remap metric names for other engines
     py server.py --engine http://h:30000 --record traces/s1.jsonl   # record a session
-    py server.py --replay traces/s1.jsonl --speed 4                    # replay it (4x)
+    py server.py --engine http://h:30000 --replay traces/s1.jsonl   # live + replay at once
+    py server.py --replay traces/s1.jsonl --no-engine --speed 4    # replay only (4x)
 
 Environment:
     SGLANG_BASE_URL  (or ENGINE_BASE_URL)  default engine base URL if --engine is not given
@@ -243,10 +251,11 @@ class ReplaySource:
 
 class LiveMonitor:
     def __init__(self, engine_base, http_port, model_id=None, poll=POLL,
-                 replay=None, speed=1.0, record_path=None):
+                 replay=None, speed=1.0, record_path=None, live_enabled=True):
         self.engine_base = engine_base.rstrip('/')
         self.http_port = http_port
         self.poll = poll
+        self.live_enabled = live_enabled      # live half of the dual-mode server
         self.lock = threading.Lock()
         self.history = deque(maxlen=HISTORY_MAX)
         self.gauges = {}
@@ -377,11 +386,11 @@ class LiveMonitor:
             **win,
         }
 
-    def _flag_point(self, point, prior=None):
+    def _flag_point(self, point, prior=None, info=None):
         """Bubble flags for a history point (b3 needs a lookback over history)."""
         if prior is None:
             prior = self.history
-        info = self.server_info
+        info = info or self.server_info
         chunk = info.get('chunk_prefill') or 4096
         running = point.get('running') or 0
         queue = point.get('queue') or 0
@@ -403,9 +412,9 @@ class LiveMonitor:
             if len(dr) >= 10 and sum(dr) / len(dr) > 250 and not pr:
                 point['b3'] = True
 
-    def bubbles(self, point):
+    def bubbles(self, point, info=None):
         """Live bubble status for the latest point + human notes."""
-        info = self.server_info
+        info = info or self.server_info
         chunk = info.get('chunk_prefill') or 4096
         running = point.get('running') or 0
         queue = point.get('queue') or 0
@@ -473,18 +482,18 @@ class LiveMonitor:
             gauges, buckets = aggregate(series)
             point = self._make_point(ts, gauges, prev_c, prev_h,
                                      prev_ts=pts[-1]['ts'] if pts else None)
-            self._flag_point(point, prior=pts)
+            self._flag_point(point, prior=pts, info=src.server_info)
             pts.append(point)
             prev_c = gauges
             prev_h = {name: buckets.get(name, []) for name in HIST_NAMES}
         with self.lock:
             self.replay_points = pts
-            self._steps = self._detect_steps(pts)
+            self._steps = self._detect_steps(pts, info=src.server_info)
             self.replay_ready = True
 
     # ---------------- guided walkthrough (replay only) ----------------
 
-    def _detect_steps(self, pts):
+    def _detect_steps(self, pts, info=None):
         """Turn the recorded points into a step-by-step account of what the
         scheduler did. Walks the timeline phase by phase and emits
         {kind, start, end, stats} steps: idle stretches, arrivals, queueing,
@@ -494,7 +503,7 @@ class LiveMonitor:
         n = len(pts)
         if n < 10:
             return []
-        info = self.server_info
+        info = info or self.server_info
         total = info.get('kv_total') or (pts[-1].get('kvTotal') or 0)
 
         def run(i):  return pts[i].get('running') or 0
@@ -724,8 +733,8 @@ class LiveMonitor:
                            self._SENTENCE * 65), 'max_tokens': 192}   # ~710 tokens
 
     def start_probe(self, kind='med', burst=1):
-        if self.replay:
-            return None, 'replay mode: probes are disabled (a trace has no engine to talk to)'
+        if not self.live_enabled:
+            return None, 'live mode disabled (--no-engine): no engine to send probes to'
         kind = kind if kind in ('fast', 'med', 'long') else 'med'
         burst = max(1, min(int(burst), 8))
         active = sum(1 for p in self.probes.values() if p['status'] in ('waiting', 'streaming'))
@@ -842,8 +851,10 @@ class LiveMonitor:
 
     # ---------------- snapshot for the UI ----------------
 
-    def snapshot(self):
-        if self.replay:
+    def snapshot(self, mode='live'):
+        if mode == 'replay':
+            if not self.replay:
+                return None
             with self.lock:
                 st = self._replay_state_locked()
                 ready = self.replay_ready
@@ -852,14 +863,14 @@ class LiveMonitor:
             if ready and cursor > 0:
                 point = pts[cursor - 1]
                 hist = pts[max(0, cursor - 240):cursor]
-                bubbles, notes = self.bubbles(point)
+                bubbles, notes = self.bubbles(point, info=self.replay.server_info)
             else:
                 point, hist, bubbles, notes = {}, [], None, None
             return {
                 'mode': 'replay',
-                'engine': self.engine_base,
-                'server_info': self.server_info,
-                'model_id': self.model_id,
+                'engine': self.replay.engine,
+                'server_info': self.replay.server_info,
+                'model_id': self.replay.model_id,
                 'poll': {'interval': self.poll, 'ok': True, 'stale_ms': 0},
                 'now': dict(point) if point else {},
                 'bubbles': bubbles,
@@ -900,6 +911,40 @@ class LiveMonitor:
 
     # ---------------- HTTP ----------------
 
+    def _pick_page(self):
+        """The '/' chooser shown when both modes are running."""
+        rep = self.replay
+        dur = rep.end_ts - rep.start_ts
+        trace_name = os.path.basename(rep.path)
+        when = time.strftime('%Y-%m-%d %H:%M', time.localtime(rep.start_ts))
+        return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live pipeline bubbles</title>
+<style>
+  body {{ background:#0b0f1a; color:#cbd5e1; font:15px/1.5 system-ui,sans-serif;
+         display:flex; min-height:100vh; margin:0; align-items:center; justify-content:center; }}
+  .box {{ max-width:640px; padding:24px; }}
+  h1 {{ font-size:22px; color:#e2e8f0; margin:0 0 4px; }}
+  .sub {{ color:#5b6778; font-size:13px; margin:0 0 22px; }}
+  a.mode {{ display:block; text-decoration:none; background:#111624; border:1px solid #222c44;
+            border-radius:12px; padding:16px 18px; margin-bottom:12px; }}
+  a.mode:hover {{ border-color:#7c3aed; background:#161b2e; }}
+  a.mode h2 {{ margin:0; font-size:16px; color:#e2e8f0; }}
+  a.mode p {{ margin:6px 0 0; font-size:13px; color:#9aa5ba; }}
+  .dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:8px; }}
+  .live .dot {{ background:#10b981; }} .replay .dot {{ background:#7c3aed; }}
+</style></head><body>
+<div class="box">
+  <h1>Live pipeline bubbles</h1>
+  <p class="sub">this server runs both modes &mdash; pick one</p>
+  <a class="mode live" href="/live"><h2><span class="dot"></span>Live engine</h2>
+     <p>{self.engine_base} &middot; /metrics @ {self.poll:g} Hz &middot; probes enabled</p></a>
+  <a class="mode replay" href="/replay"><h2><span class="dot"></span>Replay trace</h2>
+     <p>{trace_name} &middot; {when} &middot; {dur:.0f} s &middot; {rep.total} records &middot;
+     recorded engine {rep.engine}</p></a>
+</div></body></html>"""
+
     def make_handler(self, root_dir):
         mon = self
 
@@ -915,6 +960,21 @@ class LiveMonitor:
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _html(self, html):
+                body = html.encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _redirect(self, location):
+                self.send_response(302)
+                self.send_header('Location', location)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
 
             def _file(self, path):
                 try:
@@ -933,29 +993,70 @@ class LiveMonitor:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _query(self):
+                from urllib.parse import parse_qs
+                query = self.path.split('?', 1)[1] if '?' in self.path else ''
+                return parse_qs(query)
+
             def do_GET(self):
                 p = self.path.split('?', 1)[0]
-                if p in ('/', '/index.html', '/live.html'):
-                    self._file(os.path.join(root_dir, 'live.html'))
+                if p in ('/', '/index.html'):
+                    if mon.live_enabled and mon.replay:
+                        self._html(mon._pick_page())
+                    elif mon.live_enabled:
+                        self._redirect('/live')
+                    elif mon.replay:
+                        self._redirect('/replay')
+                    else:
+                        self._json({'error': 'no mode enabled'}, 404)
+                elif p in ('/live', '/live.html'):
+                    if mon.live_enabled:
+                        self._file(os.path.join(root_dir, 'live.html'))
+                    elif mon.replay:
+                        self._redirect('/replay')
+                    else:
+                        self._json({'error': 'live mode disabled (--no-engine)'}, 404)
+                elif p == '/replay':
+                    if mon.replay:
+                        self._file(os.path.join(root_dir, 'live.html'))
+                    elif mon.live_enabled:
+                        self._redirect('/live')
+                    else:
+                        self._json({'error': 'no trace loaded (--replay TRACE)'}, 404)
                 elif p == '/live.js':
                     self._file(os.path.join(root_dir, 'live.js'))
                 elif p == '/style.css':
                     self._file(os.path.join(root_dir, 'style.css'))
+                elif p.startswith('/assets/'):
+                    self._file(os.path.join(root_dir, p[1:]))
                 elif p == '/api/snapshot':
-                    self._json(mon.snapshot())
-                elif p == '/api/probes':
-                    self._json({'probes': mon.probe_summaries()})
-                elif p == '/api/probe/tail':
-                    from urllib.parse import parse_qs
-                    query = self.path.split('?', 1)[1] if '?' in self.path else ''
-                    qid = parse_qs(query).get('id', [''])[0]
-                    t = mon.probe_tail(qid)
-                    if t is None:
-                        self.send_response(404)
-                        self.end_headers()
+                    mode = self._query().get('mode', [''])[0]
+                    if mode not in ('live', 'replay'):
+                        mode = 'live' if mon.live_enabled else 'replay'
+                    if (mode == 'live' and not mon.live_enabled) or \
+                       (mode == 'replay' and not mon.replay):
+                        self._json({'error': ('live mode disabled (--no-engine)'
+                                              if mode == 'live' else 'no trace loaded')}, 404)
                         return
-                    self._json(t)
+                    self._json(mon.snapshot(mode))
+                elif p in ('/api/probes', '/api/probe/tail'):
+                    if not mon.live_enabled:
+                        self._json({'error': 'live mode disabled (--no-engine)'}, 404)
+                        return
+                    if p == '/api/probes':
+                        self._json({'probes': mon.probe_summaries()})
+                    else:
+                        qid = self._query().get('id', [''])[0]
+                        t = mon.probe_tail(qid)
+                        if t is None:
+                            self.send_response(404)
+                            self.end_headers()
+                            return
+                        self._json(t)
                 elif p == '/api/replay':
+                    if not mon.replay:
+                        self._json({'error': 'no trace loaded (--replay TRACE)'}, 404)
+                        return
                     self._json({'replay': mon.replay_state()})
                 else:
                     self.send_response(404)
@@ -964,6 +1065,10 @@ class LiveMonitor:
             def do_POST(self):
                 p = self.path.split('?', 1)[0]
                 if p == '/api/probe':
+                    if not mon.live_enabled:
+                        self._json({'ids': None,
+                                    'error': 'live mode disabled (--no-engine)'}, 404)
+                        return
                     n = int(self.headers.get('Content-Length') or 0)
                     try:
                         req = json.loads(self.rfile.read(n) or b'{}')
@@ -974,6 +1079,9 @@ class LiveMonitor:
                     made, err = mon.start_probe(kind=kind, burst=burst)
                     self._json({'ids': made, 'error': err}, code=200 if made else 409)
                 elif p == '/api/replay':
+                    if not mon.replay:
+                        self._json({'replay': None, 'error': 'no trace loaded'}, 404)
+                        return
                     n = int(self.headers.get('Content-Length') or 0)
                     try:
                         req = json.loads(self.rfile.read(n) or b'{}')
@@ -995,28 +1103,30 @@ class LiveMonitor:
     # ---------------- startup ----------------
 
     def start(self):
+        # live half (engine polling + probes + recording)
+        if self.live_enabled:
+            self.refresh_server_info()
+            if self.record_path:
+                try:
+                    self._rec_fh = open(self.record_path, 'a', encoding='utf-8')
+                    self._rec_fh.write(json.dumps({
+                        'ts': time.time(), 'type': 'session',
+                        'engine': self.engine_base,
+                        'model_id': self.model_id,
+                        'server_info': self.server_info,
+                    }) + '\n')
+                    self._rec_fh.flush()
+                    print('[record] trace -> ' + self.record_path)
+                except OSError as e:
+                    print(f'[record] cannot open {self.record_path}: {e!r}', file=sys.stderr)
+                    self._rec_fh = None
+            t = threading.Thread(target=self._poll_loop, daemon=True)
+            t.start()
+            self._poll_thread = t
+        # replay half (pre-ingest + playback pump)
         if self.replay:
             threading.Thread(target=self._replay_load, daemon=True).start()
             threading.Thread(target=self._replay_pump, daemon=True).start()
-            return
-        self.refresh_server_info()
-        if self.record_path:
-            try:
-                self._rec_fh = open(self.record_path, 'a', encoding='utf-8')
-                self._rec_fh.write(json.dumps({
-                    'ts': time.time(), 'type': 'session',
-                    'engine': self.engine_base,
-                    'model_id': self.model_id,
-                    'server_info': self.server_info,
-                }) + '\n')
-                self._rec_fh.flush()
-                print('[record] trace -> ' + self.record_path)
-            except OSError as e:
-                print(f'[record] cannot open {self.record_path}: {e!r}', file=sys.stderr)
-                self._rec_fh = None
-        t = threading.Thread(target=self._poll_loop, daemon=True)
-        t.start()
-        self._poll_thread = t
 
     def _poll_loop(self):
         while True:
@@ -1042,39 +1152,56 @@ def main():
     ap.add_argument('--record', default=None, metavar='PATH',
                     help='live mode: append every raw /metrics dump to a JSONL trace file')
     ap.add_argument('--replay', dest='replay', default=None, metavar='TRACE',
-                    help='offline mode: replay a recorded trace instead of polling an engine')
+                    help='serve a recorded trace at /replay (live mode still runs at /live '
+                         'unless --no-engine)')
+    ap.add_argument('--no-engine', action='store_true',
+                    help='disable the live half (replay only, no engine polling)')
     ap.add_argument('--speed', type=float, default=1.0,
                     help='replay speed multiplier: 1 = real time (default); 2, 4, 16, ...')
     args = ap.parse_args()
 
-    if args.replay and args.record:
-        print('--replay and --record are mutually exclusive', file=sys.stderr)
+    if args.record and args.replay and os.path.abspath(args.record) == os.path.abspath(args.replay):
+        print('--record and --replay point at the same file', file=sys.stderr)
+        sys.exit(2)
+    if args.no_engine and not args.replay:
+        print('--no-engine only makes sense with --replay', file=sys.stderr)
         sys.exit(2)
     if args.metrics:
         load_metrics_override(args.metrics)
 
-    root = os.path.dirname(os.path.abspath(__file__))
+    replay_src = None
     if args.replay:
         try:
-            src = ReplaySource(args.replay)
+            replay_src = ReplaySource(args.replay)
         except (OSError, ValueError) as e:
             print(f'[replay] cannot open trace: {e!r}', file=sys.stderr)
             sys.exit(2)
-        mon = LiveMonitor(src.engine, args.port, model_id=src.model_id, poll=args.poll,
-                          replay=src, speed=args.speed)
-        mon.server_info = src.server_info
-        mon.model_id = src.model_id
+
+    if not args.no_engine:
+        mon = LiveMonitor(args.engine, args.port, model_id=args.model, poll=args.poll,
+                          replay=replay_src, speed=args.speed, record_path=args.record)
+    else:
+        mon = LiveMonitor(args.engine, args.port, model_id=None, poll=args.poll,
+                          replay=replay_src, speed=args.speed, live_enabled=False)
+
+    if replay_src:
+        src = replay_src
         dur = src.end_ts - src.start_ts
         when = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(src.start_ts))
         print(f'[replay] trace {args.replay}: {src.total} records, {dur:.0f} s '
               f'({when} -> +{dur:.0f} s), speed {mon._rp_speed}x')
-        print(f'[replay] recorded engine: {src.engine} · model: {src.model_id}')
-    else:
-        mon = LiveMonitor(args.engine, args.port, model_id=args.model, poll=args.poll,
-                          record_path=args.record)
+        print(f'[replay] recorded engine: {src.engine} · model: {src.model_id}  ->  /replay')
+    root = os.path.dirname(os.path.abspath(__file__))
     httpd = ThreadingHTTPServer((args.host, args.port), mon.make_handler(root))
-    print(f'[live] serving http://{args.host}:{args.port}  (engine {mon.engine_base})')
-    print(f'[live] model: {args.model or "(auto)"}   poll every {args.poll}s')
+    if mon.live_enabled and mon.replay:
+        print(f'[server] dual mode at http://{args.host}:{args.port}: '
+              f'/live (engine {mon.engine_base}) + /replay ({os.path.basename(mon.replay.path)}); / picks')
+    elif mon.live_enabled:
+        print(f'[live] serving http://{args.host}:{args.port}/live  (engine {mon.engine_base})')
+    else:
+        print(f'[replay] serving http://{args.host}:{args.port}/replay  (no engine)')
+    if mon.live_enabled:
+        print(f'[live] model: {args.model or "(auto)"}   poll every {args.poll}s')
     mon.start()
     try:
         httpd.serve_forever()

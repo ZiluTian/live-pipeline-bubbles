@@ -31,8 +31,10 @@ LiveMonitor
   │    ├─ _replay_pump()         (advances the playback cursor on the recorded clock)
   │    └─ replay_control()       (play/pause/speed/seek, all under the lock)
  └── serving
-      ├── snapshot()               the JSON the browser consumes (replay: + replay state & steps)
-      └── make_handler()           ThreadingHTTPServer handler (routes + _json/_file)
+      ├── snapshot(mode)           the JSON the browser consumes (live or replay half;
+                                   replay adds replay state & steps)
+      └── make_handler()           ThreadingHTTPServer handler: /live + /replay (+ / picker),
+                                   /api/snapshot?mode=..., probes (live half), /api/replay (replay half)
 ```
 
 ## The thread model
@@ -193,7 +195,10 @@ effect is the `record` field in the snapshot, which the UI turns into a
    through sequentially. This is the key guarantee: **replay numbers are
    computed by the same code over the same bytes**, so a panel you can't
    explain live, you can replay and scrub until you can. Pre-loading also makes
-   seeking O(1) — every frame already exists.
+   seeking O(1) — every frame already exists. Note the chain is passed the
+   *trace's* `server_info` (from the session header), so bubble thresholds like
+   the ② chunk gate come from the recorded engine's config, not the live
+   engine's — matters when both halves run at once.
 3. **`_replay_pump()`** advances a cursor on the *recorded* clock. Playback is
    anchored: `replay_time = (wall_now - wall_anchor) * speed + ts_anchor`,
    re-anchored on every play/speed/seek so a speed change never jumps the
@@ -219,6 +224,28 @@ from that point, and a `replay` object carries `playing / speed / pos_frac /
 ts` for the transport plus the `steps` list for the walkthrough. What changes
 in the UI (Chapter 8): the wall clock becomes the recorded clock, the probe
 layer is disabled, and the probe buttons are replaced by the transport bar.
+
+**One process, both modes.** The two halves are independent state machines that
+can coexist: `--replay TRACE` no longer replaces the live half, it *adds* one
+(`--no-engine` is what disables the live half for a replay-only server). The
+routing that makes this visible:
+
+- `GET /live` — the live dashboard (probes, no transport);
+- `GET /replay` — the same page, transport + walkthrough, no probes;
+- `GET /` — a tiny picker when both halves run; a 302 to the only half
+  otherwise (so a replay-only laptop server just works);
+- `GET /api/snapshot?mode=live|replay` — the `?mode` parameter selects the
+  half; omitted defaults to the only enabled one. The page learns its mode
+  from its own URL path (`/live` vs `/replay`) and polls accordingly;
+- the probe endpoints (`/api/probe*`, `/api/probes`) serve the live half only,
+  `/api/replay` the replay half only; a disabled half answers with a JSON 404
+  and its page URL 302s to the enabled half.
+
+Each snapshot is stamped with the half's own identity: the live one carries the
+live engine URL and `server_info` (from `/get_server_info`), the replay one
+carries the *recorded* engine URL and config from the trace's session header —
+so a scrubbed sample trace shows `http://127.0.0.1:30000` on the `/replay`
+page even while the live half talks to a real engine on a private IP.
 
 ## Why one class and not a framework
 

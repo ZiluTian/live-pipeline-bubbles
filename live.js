@@ -1,8 +1,10 @@
 'use strict';
 /*
  * live.js — dashboard for the live pipeline-bubble monitor (server.py).
- * Polls /api/snapshot every 500 ms; draws four panels over the last 2 min:
- *   requests in flight · KV cache · token throughput · latency.
+ * Polls /api/snapshot?mode=<page mode> every 500 ms; draws four panels over
+ * the last 2 min: requests in flight · KV cache · token throughput · latency.
+ * The server can run both halves at once: /live polls the engine, /replay
+ * drives a recorded trace (PAGE_MODE comes from the URL path).
  * Live mode: probe buttons POST /api/probe; the tail box follows the newest
  *   live probe; a "● REC" badge shows when the server is recording a trace.
  * Replay mode (server started with --replay TRACE): the probe buttons are
@@ -23,6 +25,11 @@ let tailId = null;
 let mode = 'live';      // 'live' | 'replay' (from the snapshot)
 let rep = null;         // latest replay state {playing, speed, pos_frac, ts, ...}
 let scrubbing = false;  // suppress scrub-fill updates while the user drags
+
+// One dashboard, two URLs: /live polls the engine, /replay drives the trace.
+// The server can run both halves at once; the page path picks the half.
+const PAGE_MODE = location.pathname.indexOf('/replay') === 0 ? 'replay' : 'live';
+const SNAPSHOT_URL = '/api/snapshot?mode=' + PAGE_MODE;
 
 /* ---------------- formatting ---------------- */
 
@@ -488,7 +495,9 @@ function wireTransport() {
 /* ---------------- guided walkthrough (replay) ---------------- */
 
 let steps = [];        // from the snapshot's replay.steps (server-detected)
-let stepOpen = false;
+let stepOpen = true;   // the walkthrough is on by default in replay; the
+                       // "how it works" button toggles it (harmless in live:
+                       // there are no steps and the replay branch never runs)
 let stepIdx = -1;
 let dotsFor = -1;      // steps.length when the scrubber dots were last drawn
 
@@ -718,7 +727,7 @@ async function pollTail() {
 async function tick() {
   let s;
   try {
-    s = await (await fetch('/api/snapshot')).json();
+    s = await (await fetch(SNAPSHOT_URL)).json();
   } catch (e) { return; }
   mode = s.mode || 'live';
   rep = s.replay || null;

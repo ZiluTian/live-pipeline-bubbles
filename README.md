@@ -9,13 +9,15 @@ synthetic **probe** requests let you follow a *named* request through
 
 - **One file, no dependencies** — Python 3 stdlib only. `server.py` polls the
   engine's `/metrics` every 0.5 s (read-only, zero impact on serving) and serves
-  the dashboard on `http://127.0.0.1:8787`.
+  the dashboard on `http://127.0.0.1:8787/live`.
 - **Portable** — point it at any host, any model, and (with a metric-name
   mapping) any engine that exposes Prometheus-style metrics.
 - **Record & replay** — record any session (`--record trace.jsonl`) and replay
-  it later with no engine at all (`--replay trace.jsonl`): the trace is fed
-  through the *same* pipeline at its recorded timestamps, with a transport
-  (play/pause, ±60 s, 1×–64×, scrub).
+  it later with no engine at all: one process can run **both modes at once**
+  (`--replay trace.jsonl` adds `/replay` next to `/live`; `/` picks between
+  them). The trace is fed through the *same* pipeline at its recorded
+  timestamps, with a transport (play/pause, ±60 s, 1×–64×, scrub) and a
+  step-by-step "how it works" walkthrough of the scheduler.
 - **Honest** — everything is measured from the engine except bubble ③, which is
   inferred and labeled as such on the page.
 
@@ -39,12 +41,12 @@ time. Probes are synthetic requests sent by the monitor itself.
 ```bash
 # default engine is http://127.0.0.1:30000 (override below)
 python server.py
-# -> serving http://127.0.0.1:8787
+# -> live dashboard on http://127.0.0.1:8787/live
 ```
 
-Open **http://127.0.0.1:8787**. The engine config line (TP, KV budget, running
-slots, chunk size, schedule policy, speculative decoding) is read live from the
-engine's `/get_server_info`.
+Open **http://127.0.0.1:8787/live** (or just `:8787` — it redirects). The
+engine config line (TP, KV budget, running slots, chunk size, schedule policy,
+speculative decoding) is read live from the engine's `/get_server_info`.
 
 Point it at a different engine / model:
 
@@ -71,7 +73,8 @@ python server.py
 | `--poll` | `0.5` | seconds between `/metrics` polls |
 | `--metrics FILE` | — | JSON mapping logical metric names → this engine's metric names (see [Portability](#portability)) |
 | `--record PATH` | — | live mode: append every raw `/metrics` dump to a JSONL trace (see [Record & replay](#record--replay-offline-mode)) |
-| `--replay TRACE` | — | offline mode: replay a recorded trace instead of polling an engine |
+| `--replay TRACE` | — | serve a recorded trace at `/replay`; `/live` keeps running unless `--no-engine` (one process, both modes) |
+| `--no-engine` | off | disable the live half entirely (replay-only server, no engine polling) |
 | `--speed N` | `1` | replay speed multiplier (0.25–64); changeable live from the transport |
 
 ## What you see
@@ -119,8 +122,12 @@ agnostic, and re-parseable later if the parser is ever fixed.
 python server.py --engine http://YOUR-HOST:30000 --record traces/session.jsonl
 #   → a "● REC traces/session.jsonl" badge appears in the dashboard header
 
-# replay (offline — no engine required)
-python server.py --replay traces/session.jsonl --speed 4
+# replay + live at once (one process, both modes)
+python server.py --engine http://YOUR-HOST:30000 --replay traces/session.jsonl
+#   → /live is the engine, /replay is the trace; / picks between them
+
+# replay only (no engine needed, e.g. on a laptop)
+python server.py --replay traces/session.jsonl --no-engine --speed 4
 #   → the probe buttons become a transport: play/pause, ±60 s, 1×–64×, scrubber
 ```
 
@@ -135,15 +142,20 @@ A trace contains:
 
 In replay, every panel, chip and bubble flag ①–⑥ is computed by the *same code*
 over the *same recorded data* — the only difference is that the clock is the
-recorded one. Probes are disabled (a trace has no engine to talk to); probes
-fired *during* a recording show up only as their effect on the gauges (running
-spiking, prompt/decode rate), not as named rows.
+recorded one and the header shows the *recorded* engine/model from the trace's
+session header. In the dual-mode server the two halves are fully independent:
+`/live` keeps polling the real engine and firing probes, while `/replay` plays
+the trace; a probe fired on `/live` is invisible to `/replay` (and vice versa),
+except that probes fired *during* a recording show up in a later replay only as
+their effect on the gauges (running spiking, prompt/decode rate), not as named
+rows.
 
 `traces/sample.jsonl` is a ~45 s capture against a real engine (engine address
 scrubbed) so you can try replay immediately:
 
 ```bash
-python server.py --replay traces/sample.jsonl
+python server.py --replay traces/sample.jsonl --no-engine
+# -> http://127.0.0.1:8787/replay  (transport + "how it works" walkthrough)
 ```
 
 > Traces may contain your engine address and model name. `traces/*` is
@@ -151,11 +163,12 @@ python server.py --replay traces/sample.jsonl
 
 ### Walkthrough: how the scheduler works (replay only)
 
-Replay doubles as a teaching tool. In replay mode, the transport has a
-**"how it works"** button: the server detects the scheduling story in the
-recorded points (arrivals, queueing, admissions, completions, retractions,
-steady decode, idle stretches — each with its measured stats) and the
-dashboard turns it into a **step-by-step walkthrough**:
+Replay doubles as a teaching tool, and the walkthrough is a **default
+feature** of the replay page: as soon as the trace is loaded, the server's
+detected scheduling story (arrivals, queueing, admissions, completions,
+retractions, steady decode, idle stretches — each with its measured stats)
+is narrated **step by step** while the transport plays. The **"how it
+works"** button in the transport toggles the card off (or back on):
 
 - a **step card** above the blurb narrates the current step ("Concurrent
   arrival — 2 requests", "Steady-state decode · 265 tok/s", "Completion — 1
@@ -195,13 +208,17 @@ The full list of logical signals and what each drives is in
 
 | endpoint | description |
 |----------|-------------|
-| `GET /` | the dashboard |
-| `GET /api/snapshot` | current point + history (~2 min) + bubbles + probes |
-| `GET /api/probes` | recent probe summaries |
-| `GET /api/probe/tail?id=P<n>` | the live text tail of one probe |
-| `POST /api/probe` `{"kind":"fast|med|long","burst":n}` | inject probe(s) |
-| `GET /api/replay` | replay state (only in `--replay` mode) |
-| `POST /api/replay` `{"action":"toggle|play|pause"}` / `{"speed":n}` / `{"frac":0..1}` / `{"ts":epoch}` | transport controls (replay mode) |
+| `GET /` | mode picker (dual mode) or a redirect to the only mode |
+| `GET /live` · `GET /replay` | the dashboard (same page; the URL path picks the half) |
+| `GET /api/snapshot?mode=live\|replay` | current point + history (~2 min) + bubbles + probes; `?mode` selects the half (defaults to the only enabled one) |
+| `GET /api/probes` | recent probe summaries (live half) |
+| `GET /api/probe/tail?id=P<n>` | the live text tail of one probe (live half) |
+| `POST /api/probe` `{"kind":"fast\|med\|long","burst":n}` | inject probe(s) (live half) |
+| `GET /api/replay` | replay state incl. `steps` (replay half) |
+| `POST /api/replay` `{"action":"toggle\|play\|pause"}` / `{"speed":n}` / `{"frac":0..1}` / `{"ts":epoch}` | transport controls (replay half) |
+
+A half that isn't enabled answers its endpoints with a 404 and a JSON error;
+`/live` and `/replay` redirect to the half that is enabled.
 
 ## Files
 
