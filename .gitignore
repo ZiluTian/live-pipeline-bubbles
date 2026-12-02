@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# user-specific metric mappings (the example stays tracked)
+metrics.*.json
+!metrics.example.json

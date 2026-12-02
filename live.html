@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Live Pipeline Bubbles — live engine monitor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+<style>
+  .bubble-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+  .bubble { background: #111624; border: 1px solid #222c44; border-radius: 10px; padding: 8px 10px; min-height: 64px; }
+  .bubble .top { display: flex; gap: 8px; align-items: center; }
+  .bubble .n { font-size: 17px; font-weight: 700; color: #5b6778; }
+  .bubble .t { font-size: 12px; color: #9aa5ba; font-weight: 600; }
+  .bubble .s { font-size: 11px; color: #5b6778; margin-top: 4px; line-height: 1.35; }
+  .bubble.active { color: #e2e8f0; }
+  .bubble.active .s { color: #cbd5e1; }
+  .bubble[data-b="1"].active { border-color: #94a3b8; background: rgba(148,163,184,.08); }
+  .bubble[data-b="1"].active .n { color: #cbd5e1; }
+  .bubble[data-b="2"].active { border-color: #f59e0b; background: rgba(245,158,11,.07); }
+  .bubble[data-b="2"].active .n { color: #f59e0b; }
+  .bubble[data-b="3"].active { border-color: #eab308; background: rgba(234,179,8,.07); }
+  .bubble[data-b="3"].active .n { color: #eab308; }
+  .bubble[data-b="4"].active { border-color: #8b5cf6; background: rgba(139,92,246,.09); }
+  .bubble[data-b="4"].active .n { color: #8b5cf6; }
+  .bubble[data-b="5"].active { border-color: #3a4356; background: rgba(120,130,150,.06); }
+  .bubble[data-b="5"].active .n { color: #9aa5ba; }
+  .bubble[data-b="6"].active { border-color: #fbbf24; background: rgba(251,191,36,.07); }
+  .bubble[data-b="6"].active .n { color: #fbbf24; }
+
+  .tail { margin-top: 10px; background: #0b0f1a; border: 1px solid #1e2637; border-radius: 8px;
+          padding: 10px 12px; font-family: ui-monospace, monospace; font-size: 12px;
+          white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow: auto;
+          min-height: 34px; color: #9aa5ba; }
+  .tail .head { font-family: system-ui, sans-serif; font-size: 11px; color: #5b6778;
+                margin-bottom: 6px; display: flex; gap: 10px; }
+  .tail .head b { color: #e2e8f0; }
+  #probeTable tr.live td { background: rgba(59,130,246,.07); }
+  #probeTable td { vertical-align: top; }
+  .canvas-wrap canvas { height: 150px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>Live pipeline bubbles <span class="tag">real engine · /metrics @ 2 Hz</span></h1>
+    <p class="engine" id="engineLabel">connecting…</p>
+  </div>
+  <div class="controls">
+    <button id="btnProbe" class="primary">+ probe</button>
+    <button id="btnBurst" title="four medium probes at once — fills the 4-slot batch and the queue">burst ×4</button>
+    <button id="btnLong" title="~1.6k-token prompt, 96 output tokens">long probe</button>
+    <span class="ctrl"><span id="liveDot" style="color:#ef4444">●</span> <span id="liveState">connecting</span></span>
+  </div>
+</header>
+
+<p class="blurb" id="blurb">Live view of a <b>SGLang scheduler</b>. Engine-level gauges arrive every 0.5&nbsp;s; the “probe” buttons send small synthetic requests so you can follow a <i>named</i> request through queue&nbsp;→&nbsp;prefill&nbsp;→&nbsp;decode in real time.</p>
+
+<div class="nowbar" id="chips"></div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Bubble status · live</h2>
+    <span class="hint">③ is inferred from rates (the engine does not expose per-pass budgets); everything else is measured.</span>
+  </div>
+  <div class="bubble-strip" id="bubbleStrip">
+    <div class="bubble" data-b="1"><div class="top"><span class="n">①</span><span class="t">queue / slots</span></div><div class="s" data-s>…</div></div>
+    <div class="bubble" data-b="2"><div class="top"><span class="n">②</span><span class="t">KV gate</span></div><div class="s" data-s>…</div></div>
+    <div class="bubble" data-b="3"><div class="top"><span class="n">③</span><span class="t">prefill starved</span></div><div class="s" data-s>…</div></div>
+    <div class="bubble" data-b="4"><div class="top"><span class="n">④</span><span class="t">big prefill</span></div><div class="s" data-s>…</div></div>
+    <div class="bubble" data-b="5"><div class="top"><span class="n">⑤</span><span class="t">idle</span></div><div class="s" data-s>…</div></div>
+    <div class="bubble" data-b="6"><div class="top"><span class="n">⑥</span><span class="t">light decode</span></div><div class="s" data-s>…</div></div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Requests in flight</h2>
+    <span class="hint">num_running_reqs vs the 4 running slots · queue depth (①) stacked on top</span>
+  </div>
+  <div class="canvas-wrap"><canvas id="pReq"></canvas></div>
+  <div class="legend">
+    <span class="legend-item"><i style="background:#3b82f6"></i> running (in a pass)</span>
+    <span class="legend-item"><i style="background:rgba(148,163,184,.45)"></i> queued (①)</span>
+    <span class="legend-item"><i style="border-top:2px dashed #7d889e;background:transparent"></i> slot limit</span>
+    <span class="legend-item"><i style="background:#ef4444"></i> retraction event</span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>KV cache</h2>
+    <span class="hint">pool occupancy = active + radix-cache, vs the 400,491-token budget · the gate (②) closes when free &lt; 4,096 (one chunked-prefill chunk)</span>
+  </div>
+  <div class="canvas-wrap"><canvas id="pKV"></canvas></div>
+  <div class="legend">
+    <span class="legend-item"><i style="background:#8b5cf6"></i> active (in a pass)</span>
+    <span class="legend-item"><i style="background:rgba(148,163,184,.4)"></i> radix-cache (evictable, stacked)</span>
+    <span class="legend-item"><i style="background:rgba(245,158,11,.35)"></i> headroom &lt; one chunk (gate closed, ②)</span>
+    <span class="legend-item"><i style="border-top:2px dashed #f59e0b;background:transparent"></i> free ≥ 4,096 line</span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Token throughput</h2>
+    <span class="hint">decode tok/s from per-token ITL samples · prompt tokens are batched at request completion, so big prefills (④) show up as labeled spikes · grey band = scheduler idle (⑤)</span>
+  </div>
+  <div class="canvas-wrap"><canvas id="pTok"></canvas></div>
+  <div class="legend">
+    <span class="legend-item"><i style="background:#10b981"></i> decode tok/s (per-token)</span>
+    <span class="legend-item"><i style="background:rgba(139,92,246,.7)"></i> ④ big-prefill spike</span>
+    <span class="legend-item"><i style="background:rgba(120,130,150,.35)"></i> idle ⑤</span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Latency · per-window averages</h2>
+    <span class="hint">TTFT / ITL / E2E averaged over the last polling window (histogram deltas) · nulls = no completions in window</span>
+  </div>
+  <div class="canvas-wrap"><canvas id="pLat"></canvas></div>
+  <div class="legend">
+    <span class="legend-item"><i style="background:#3b82f6"></i> TTFT</span>
+    <span class="legend-item"><i style="background:#10b981"></i> ITL</span>
+    <span class="legend-item"><i style="background:#8b5cf6"></i> E2E</span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Probe requests</h2>
+    <span class="hint">synthetic requests sent by this server (≤ 256 output tokens each) — the engine’s only per-request telemetry comes from requests you inject</span>
+  </div>
+  <table id="probeTable">
+    <thead><tr>
+      <th>id</th><th>kind</th><th>status</th><th>prompt tok</th><th>out tok</th>
+      <th>TTFT</th><th>ITL</th><th>e2e</th><th>elapsed</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+  <div class="tail" id="probeTail"><div class="head">no probe in flight — press <b>+ probe</b> or <b>burst ×4</b></div></div>
+</div>
+
+<footer>
+  Source: SGLang <code>sglang:*</code> gauges from <span id="srcHost">…</span>/metrics (0.5 s poll, read-only).
+  TP-rank duplicate series are collapsed (max); label-split series (streaming vs not) are summed.
+  The engine exposes no per-request state over HTTP — in-flight traffic is seen only as engine-level gauges; probes are the per-request layer.
+</footer>
+
+<script src="live.js"></script>
+</body>
+</html>
