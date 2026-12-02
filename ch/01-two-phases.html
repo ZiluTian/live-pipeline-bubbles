@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>01 · Prefill and decode — Pipeline Bubbles</title>
+<meta name="description" content="The two phases of a request, why they&#x27;re different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="01">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch active" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#anatomy-of-a-request">Anatomy of a request</a><a class="side-h2" href="#prefill-the-big-parallel-pass">Prefill: the big parallel pass</a><a class="side-h2" href="#decode-the-one-token-at-a-time-grind">Decode: the one-token-at-a-time grind</a><a class="side-h2" href="#the-asymmetry-tabulated">The asymmetry, tabulated</a><a class="side-h2" href="#what-sharing-buys-in-each-phase">What sharing buys in each phase</a><a class="side-h2" href="#a-number-sense-for-the-reference-engine">A number sense for the reference engine</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part I · Chapter 01 · 5 min read</div>
+  <h1>Prefill and decode</h1>
+  <p class="chapter-blurb">The two phases of a request, why they're different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.</p>
+  <p class="dropcap">Before we can watch a scheduler, we have to know what it is scheduling. Every
+request on a running LLM engine passes through two phases that are different
+animals in every way that matters — what work they do, which resource limits
+them, and how their cost grows. Everything else in this book (every pass,
+queue, gate, and bubble in the later chapters) is a response to the tension
+between these two phases.</p>
+<h2 id="anatomy-of-a-request">Anatomy of a request</h2>
+<p>A request is a prompt — the conversation so far, tokenized — plus sampling
+parameters. The model is a deterministic state machine over it: same prompt,
+same cache, same output tokens. The engine's job is to run that state machine
+for <em>many</em> prompts at once, sharing one GPU.</p>
+<p>Each request's life has two phases, in order:</p>
+<ul>
+<li><strong>Prefill</strong> — run the <em>entire</em> prompt through the model in one go. It
+  produces the first output token, and it computes the key/value (KV)
+  entries for every prompt token.</li>
+<li><strong>Decode</strong> — generate the reply one token at a time. Each step re-reads
+  the <em>entire</em> conversation (prompt + everything generated so far) from the
+  <strong>KV cache</strong>, computes one new token, and appends its KV.</li>
+</ul>
+<p>The two phases almost never overlap inside a single request — prefill must
+finish before the first decode token exists. But a serving engine runs <em>many</em>
+requests at once, and that is where the scheduler lives.</p>
+<h2 id="prefill-the-big-parallel-pass">Prefill: the big parallel pass</h2>
+<p>In prefill, all of the prompt's tokens are available at once, so the compute
+is <em>parallel across tokens</em>: one large batched forward over <code>prompt_tokens</code>.
+The dominant cost is the matrix multiplications (the "big GEMM"), with
+attention scaling roughly quadratically in prompt length. Prefill is
+therefore <strong>compute-bound</strong> — the GPU's arithmetic units are the bottleneck
+— and it is fast per token, but it does <em>all</em> of the prompt's work up front.</p>
+<p>Two properties follow, and both shape the scheduler:</p>
+<ol>
+<li><strong>Prefill is bursty work.</strong> Its size is set by the prompt, which varies
+   from a handful of tokens to hundreds of thousands. A single request can
+   ask for more compute than the whole engine can deliver in a short time —
+   which is why a long prompt is chopped into <em>chunks</em> (Chapter 4) instead
+   of being prefilled whole.</li>
+<li><strong>Prefill writes the KV.</strong> When it is done, the request's prompt lives in
+   the KV pool (Chapter 3); decode never re-computes it. Every token a
+   request has ever seen is a KV row somebody had to pay for.</li>
+</ol>
+<h2 id="decode-the-one-token-at-a-time-grind">Decode: the one-token-at-a-time grind</h2>
+<p>Decode is the opposite animal. Each step:</p>
+<ol>
+<li>reads the request's <strong>entire</strong> cached context (prompt + all generated
+   tokens) from the KV cache,</li>
+<li>computes <strong>one</strong> new token,</li>
+<li>appends that token's KV to the cache.</li>
+</ol>
+<p>The compute per token is tiny — one token of attention plus a few
+matrix-vector multiplies. The dominant cost is <em>reading</em>: the model weights
+(multi-GB, in HBM) and the request's KV, on every single step. Decode is
+<strong>memory-bandwidth-bound</strong>, and its latency per token is the wall time of the
+pass.</p>
+<p>One gauge on this engine measures the decode half's problem directly:
+<code>decode_sum_seq_lens</code> — the sum of context lengths in the running decode
+batch, i.e. how much KV the decode pass must stream. Long conversations make
+this number climb while the compute stays "one token per stream." That is
+why decode gets slower per token the longer the conversation gets, even
+though each step does less new work.</p>
+<h2 id="the-asymmetry-tabulated">The asymmetry, tabulated</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th></th>
+<th>prefill</th>
+<th>decode</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>work per pass</td>
+<td>the new prompt (or one chunk of it)</td>
+<td>one token per request</td>
+</tr>
+<tr>
+<td>parallelism</td>
+<td>across the prompt's tokens</td>
+<td>across requests (the batch)</td>
+</tr>
+<tr>
+<td>bound by</td>
+<td>compute (FLOPs)</td>
+<td>memory bandwidth (HBM traffic)</td>
+</tr>
+<tr>
+<td>cost growth</td>
+<td>fast with prompt length (attention ~quadratic)</td>
+<td>linear in context length, per pass</td>
+</tr>
+<tr>
+<td>arrives as</td>
+<td>bursts (a new prompt lands)</td>
+<td>a steady drip (one token per stream, per pass)</td>
+</tr>
+<tr>
+<td>produces</td>
+<td>the first output token</td>
+<td>every subsequent token</td>
+</tr>
+</tbody>
+</table></div>
+<p>Two workload shapes, one GPU. That is the whole problem the scheduler exists
+to solve: a steady drip of tiny, bandwidth-bound steps interleaved with
+bursts of big, compute-bound work, competing for a finite pool of KV that
+both consume.</p>
+<h2 id="what-sharing-buys-in-each-phase">What sharing buys in each phase</h2>
+<p>The phases also differ in <em>how</em> batching helps, and it is worth being precise:</p>
+<ul>
+<li><strong>Decode batching amortizes the weights.</strong> The model weights must be
+  streamed from HBM for the pass either way; four streams sharing one pass
+  read the weights once and produce four tokens. That is why a full decode
+  batch (4 streams on the reference engine, ≈ 160 tok/s each ≈ 640 tok/s
+  total) beats a lone stream by an order of magnitude. Total decode rate is
+  <em>streams × per-stream speed</em> — the product, which is why a panel that
+  shows only one of the two lies.</li>
+<li><strong>Prefill sharing is limited by a pass budget.</strong> Several prompts can share
+  a prefill pass, but only up to a token budget — the <em>chunk</em> (Chapter 4).
+  The budget exists because one giant prefill would stall every decoder for
+  its whole duration.</li>
+</ul>
+<p>A single request can't overlap its own phases, but the engine can overlap
+<em>requests</em>: while one request prefills, others decode. What one pass
+actually contains, and who gets to be in it, is the next chapter.</p>
+<h2 id="a-number-sense-for-the-reference-engine">A number sense for the reference engine</h2>
+<p>The engine this book watches (SGLang v0.5.21 serving
+<code>RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead</code>):</p>
+<ul>
+<li><strong>TP=2</strong> — the model's weights are split across two GPUs, and both GPUs
+  run every pass together (Chapter 2 explains why this does <em>not</em> mean "two
+  requests").</li>
+<li><strong>4 running slots</strong> — at most 4 requests in flight at once.</li>
+<li><strong>4,096-token prefill chunk</strong> — the prefill budget per pass.</li>
+<li><strong>400,491-token KV pool</strong> — the total KV budget (FP8 KV entries), of which
+  a large share sits in the evictable radix cache even when the engine is
+  idle (Chapter 3).</li>
+<li><strong>speculative decoding</strong> — 4 draft tokens per decode pass, verified by the
+  target model. Decode can then emit several accepted tokens per pass per
+  request; the ITL counter still ticks once per <em>accepted</em> output token, so
+  every rate in this book is unchanged by the optimization.</li>
+</ul>
+<p>Every number above is a configuration value, not physics — which is why the
+monitor (Part II) reads them from the engine at startup instead of assuming
+them.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="../index.html"><span>Contents</span><strong>Start over</strong></a><a class="pager-card pager-next" href="02-continuous-batching.html"><span>NEXT · chapter 02</span><strong>Continuous batching & the pass</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

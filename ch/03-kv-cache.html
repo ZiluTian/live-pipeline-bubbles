@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03 · The KV cache — Pipeline Bubbles</title>
+<meta name="description" content="The fixed pool, its three-way partition, the token_usage trap, and the radix tree that turns yesterday&#x27;s requests into today&#x27;s free prefill.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="03">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch active" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#what-a-kv-entry-is">What a KV entry is</a><a class="side-h2" href="#the-three-way-partition">The three-way partition</a><a class="side-h2" href="#where-the-pressure-comes-from">Where the pressure comes from</a><a class="side-h2" href="#prefix-sharing-why-the-cache-exists">Prefix sharing: why the cache exists</a><a class="side-h2" href="#the-cached-region-is-soft-memory">The cached region is soft memory</a><a class="side-h2" href="#the-agent-loop-made-affordable">The agent loop, made affordable</a><a class="side-h2" href="#where-this-leaves-us">Where this leaves us</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part I · Chapter 03 · 6 min read</div>
+  <h1>The KV cache</h1>
+  <p class="chapter-blurb">The fixed pool, its three-way partition, the <code>token_usage</code> trap, and the radix tree that turns yesterday's requests into today's free prefill.</p>
+  <p class="dropcap">Chapter 2 gave us the pass — the unit of time. This chapter is the unit of
+space: the <strong>KV cache</strong>, the engine's fixed, finite working set. Every pass
+draws on it, both phases consume it, and every admission decision in
+Chapter 4 is ultimately a question about how much of it is free.</p>
+<h2 id="what-a-kv-entry-is">What a KV entry is</h2>
+<p>Attention needs, for every token, the keys and values of every <em>prior</em> token
+— per layer. A running request's entire conversation therefore lives in the
+pool: the prompt's KV (written by prefill) plus one new KV per generated
+token, appended by every decode step.</p>
+<p>The pool is sized at startup and never grows: <code>max_total_num_tokens</code> =
+<strong>400,491 tokens</strong> on the reference engine, carved out of HBM after the model
+weights (<code>mem_fraction_static = 0.82</code>). The reference engine stores KV in
+<strong>FP8</strong> (<code>kv_cache_dtype = fp8_e4m3</code>) — half the bytes of BF16 KV, which is
+why the pool holds that many tokens. It is a configuration detail worth
+knowing: the <em>token</em> count is what the scheduler counts; the bytes are the
+price.</p>
+<p>A request's share of the pool is born with it and grows with it: prefill
+reserves the prompt's KV (chunk by chunk, Chapter 4), and decode appends one
+token per pass. There is no "release it temporarily" — the KV is the
+request's memory, until the request ends.</p>
+<h2 id="the-three-way-partition">The three-way partition</h2>
+<p>At any instant the pool is partitioned exactly three ways:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>    ┌──────────────────────────────────────────────┐
+    │                 KV pool (total)              │
+    │  ┌───────────────┐  ┌─────────────────────┐  │
+    │  │   active      │  │  radix-cache        │  │
+    │  │ (in a pass)   │  │  (evictable / cached)│  │
+    │  └───────────────┘  └─────────────────────┘  │
+    │                  free                          │
+    └──────────────────────────────────────────────┘
+</pre></div>
+<ul>
+<li><strong>active</strong> (<code>kv_used_tokens</code>) — tokens of requests currently in a pass.</li>
+<li><strong>evictable / cached</strong> (<code>kv_evictable_tokens</code>) — the <strong>radix cache</strong>:
+  recently used prefixes (a shared system prompt, a finished conversation)
+  kept around so the next request that shares the prefix doesn't re-prefill
+  it. It can be thrown away if needed.</li>
+<li><strong>free</strong> (<code>kv_available_tokens</code>) — tokens with nothing in them.</li>
+</ul>
+<p><code>active + evictable + free == total</code>, at every instant. The monitor checks
+this identity on every poll (Chapter 9, invariant 1) — it has caught every
+aggregation bug this project has had.</p>
+<blockquote>
+<p><strong>A subtlety that shaped the UI.</strong> The engine's <code>token_usage</code> gauge is
+<code>active / total</code> — it <em>excludes</em> the radix cache. So a system can read
+"40% used" while the pool is actually 97% occupied, because 57% is cached.
+The dashboard therefore shows true <em>pool occupancy</em> (active + evictable),
+not the raw <code>token_usage</code> — and the ② gate keys on <em>free</em> tokens, which is
+the only term the scheduler's admission actually tests.</p>
+</blockquote>
+<h2 id="where-the-pressure-comes-from">Where the pressure comes from</h2>
+<p>Two consumers, in two different shapes:</p>
+<ul>
+<li><strong>Prefill reserves up front.</strong> A 4,096-token chunk must have its KV
+  allocated <em>before</em> the pass runs — the pass can't compute attention into
+  unallocated rows. So a big prefill eats free tokens in one jump (the
+  ~4,096 dip you see in the KV panel as a chunk lands).</li>
+<li><strong>Decode grows forever.</strong> Every running request appends one KV token per
+  decode pass. Four long conversations is a slow drip, but at a 10,000-token
+  context each, the four of them hold ~40,000 <em>active</em> tokens — and the drip
+  never stops while they run.</li>
+</ul>
+<p>Two ways to run out, both in Chapter 4: <strong>admission</strong> (there isn't room for
+the next prefill chunk — the ② gate) and <strong>mid-decode</strong> (the next decode
+step itself doesn't fit — retraction).</p>
+<h2 id="prefix-sharing-why-the-cache-exists">Prefix sharing: why the cache exists</h2>
+<p>Two requests with the same prompt prefix have the <em>same</em> KV rows for that
+prefix — the math doesn't care whose request it is. The engine keeps
+recently used prefixes in a <strong>radix tree</strong> (<code>tree_cache</code>; <code>radix_cache.py</code> in
+SGLang), keyed by token sequence: a path from the root is a prefix, and a
+shared system prompt is a shared trunk that every request over it walks
+through.</p>
+<p>The tree does two jobs, at two moments:</p>
+<ul>
+<li><strong>At admission — <code>match_prefix()</code>.</strong> A new request's prompt is matched
+  against the tree; the longest cached prefix is <em>reused</em>, not recomputed.
+  Only the uncached suffix is prefilled. (<code>RadixCache.match_prefix</code> walks
+  from the root; if a match ends inside a stored segment the node is split,
+  so the boundary is exact and the tree stays dense.) This is "prefix
+  caching," and <code>cached_tokens_total</code> / <code>cache_hit_rate</code> measure how much
+  prefill work it saves.</li>
+<li><strong>At release — <code>insert</code> / <code>evict</code>.</strong> When a request finishes,
+  <code>release_kv_cache()</code> hands its KV to the tree (<code>insert_req</code> — with the
+  prompt split off as its own node so the <em>prompt</em> trunk survives even if
+  the output tail is evicted first). When free space runs short, <code>evict()</code>
+  removes leaves by priority — LRU on this engine
+  (<code>radix_eviction_policy = "lru"</code>) — freeing their rows back to <em>free</em>.
+  Evicted KV is simply gone: it can be recomputed later, which is the price
+  the cache pays for being soft.</li>
+</ul>
+<p>One mechanism keeps in-flight requests safe: <strong>lock references</strong>. When a
+request matches a prefix, the nodes along its path are locked
+(<code>inc_lock_ref</code>), moving their tokens from <em>evictable</em> to <em>protected</em> — the
+tree can evict around them but never through them. Locked rows are what makes
+the partition honest: the "evictable" band is, by definition, reclaimable.</p>
+<h2 id="the-cached-region-is-soft-memory">The cached region is soft memory</h2>
+<p>The consequences of "soft":</p>
+<ul>
+<li><strong>A 97%-occupied pool can still admit new work</strong> — the allocator can
+  reclaim the evictable band. That is why ② tests <em>free</em> tokens, and why
+  <code>token_usage</code> (active only) is the wrong number to watch (above).</li>
+<li><strong>The cache outlives requests.</strong> When the last request ends, the pool
+  doesn't empty — it flips from <em>active</em> to <em>cached</em>, and sits there, fully
+  occupied, doing nothing, until either a new request re-matches it or the
+  LRU order erodes it under pressure. Idle with a full pool is a normal,
+  <em>desirable</em> state: the next request's prefill will be mostly a hit.</li>
+</ul>
+<h2 id="the-agent-loop-made-affordable">The agent loop, made affordable</h2>
+<p>The engine in this book serves an agent (among other things: this very
+conversation). An agent loop against an engine looks like:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>turn k:    [request k]   prefill + decode → response ends with a tool call
+           (harness runs the tool: 0.2 s … 60 s)
+turn k+1:  [request k+1] prompt = conversation so far + tool result
+</pre></div>
+<p>Request k+1's prompt is request k's conversation plus the tool output — a
+long <strong>shared prefix</strong>. If the tree still holds it (it usually does: the gap
+is short and the prefix is hot), turn k+1's prefill is mostly a cache hit and
+only the tool output is computed fresh. <code>cache_hit_rate</code> on an agentic
+workload is the number that tells you the loop is cheap.</p>
+<p>If the gap is long enough that LRU erosion ate the conversation, the next
+turn re-prefills from scratch — and you can <em>see</em> it on the dashboard: the
+hit-rate chip drops, and the next turn arrives as a ④ spike (Chapter 10's
+thresholds) for a prompt that was "mostly old."</p>
+<p>And while the tool runs, the engine's own state is unmistakable: <code>running =
+0</code>, <code>queue = 0</code> — bubble ⑤ — while the pool sits 96% full of evictable
+prefixes nobody is using. "Idle" on a single-client agentic engine is
+exactly that picture: an empty scheduler over a full cache. What that idle
+<em>means</em> (whose time is it?) is the next chapter.</p>
+<h2 id="where-this-leaves-us">Where this leaves us</h2>
+<p>The pool is fixed, the partition is exact, and the cache is soft. The
+remaining question is the practical one: how does the scheduler decide what
+fits — and what happens, in each of the two ways, when it doesn't?</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="02-continuous-batching.html"><span>PREV · chapter 02</span><strong>Continuous batching & the pass</strong></a><a class="pager-card pager-next" href="04-chunked-prefill-retraction.html"><span>NEXT · chapter 04</span><strong>Chunked prefill & retraction</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

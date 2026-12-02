@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07 · Design decisions — Pipeline Bubbles</title>
+<meta name="description" content="Why a local poller + ThreadingHTTPServer, why stdlib-only, the measured-vs-inferred line, and the probe strategy.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="07">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch active" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#decision-1-a-local-poller-not-a-push-feed">Decision 1: a local poller, not a push feed</a><a class="side-h2" href="#decision-2-stdlib-only-one-file">Decision 2: stdlib only, one file</a><a class="side-h2" href="#decision-3-threadinghttpserver-not-asyncio">Decision 3: `ThreadingHTTPServer`, not asyncio</a><a class="side-h2" href="#decision-4-measured-vs-inferred-—-a-hard-line">Decision 4: measured vs inferred — a hard line</a><a class="side-h2" href="#decision-5-probes-are-the-per-request-layer-and-theyre-small">Decision 5: probes are the per-request layer, and they&#x27;re small</a><a class="side-h2" href="#decision-6-the-dashboard-is-the-servers-client">Decision 6: the dashboard is the server&#x27;s client</a><a class="side-h2" href="#decision-7-portability-is-a-first-class-contract">Decision 7: portability is a first-class contract</a><a class="side-h2" href="#what-we-didnt-do-and-why">What we *didn&#x27;t* do (and why)</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part II · Chapter 07 · 5 min read</div>
+  <h1>Design decisions</h1>
+  <p class="chapter-blurb">Why a local poller + <code>ThreadingHTTPServer</code>, why stdlib-only, the measured-vs-inferred line, and the probe strategy.</p>
+  <p class="dropcap">Chapter 6 told us <em>what</em> the engine says. This chapter is <em>why</em> the monitor is
+shaped the way it is. Each decision has a cost; the point is that the costs were
+chosen deliberately.</p>
+<h2 id="decision-1-a-local-poller-not-a-push-feed">Decision 1: a local poller, not a push feed</h2>
+<p>The engine already serves <code>/metrics</code> in a standard format. Rather than add
+instrumentation, a sidecar, or a message queue, we <strong>pull</strong>: a tiny loop fetches
+<code>/metrics</code> every 0.5 s.</p>
+<ul>
+<li><strong>Pros:</strong> read-only (zero impact on serving), no changes to the engine, trivially
+  portable, works with any Prometheus endpoint.</li>
+<li><strong>Cons:</strong> you can't see sub-0.5 s events, and a slow engine can make a poll
+  overlap the next. We accept both: 2 Hz is far faster than a human can read, and
+  we serialize poll state under a lock so overlap is safe.</li>
+</ul>
+<p>A 0.5 s window is a deliberate trade: fast enough to catch a burst, slow enough
+that the network cost of one small HTTP GET is negligible.</p>
+<h2 id="decision-2-stdlib-only-one-file">Decision 2: stdlib only, one file</h2>
+<p>No <code>requests</code>, no <code>prometheus_client</code>, no framework. Just <code>urllib</code>, <code>http.server</code>,
+<code>threading</code>, <code>json</code>, <code>re</code>, <code>collections.deque</code>.</p>
+<p>Why?
+- <strong>Zero install friction.</strong> <code>python server.py</code> is the whole setup. You can run it
+  on a jump host, a laptop, a container, without <code>pip</code>.
+- <strong>Trust.</strong> The entire data path is ~600 lines you can read in one sitting. When a
+  number looks wrong, you can trace it to the line that computed it. A dependency
+  tree makes that harder.
+- <strong>Portability.</strong> No Python-version pinning beyond "3.x", no native builds.</p>
+<p>The cost is that we hand-roll Prometheus parsing (Chapter 9) and HTTP serving
+(Chapter 8). That's fine at this scale — the <code>/metrics</code> format is simple and stable.</p>
+<h2 id="decision-3-threadinghttpserver-not-asyncio">Decision 3: <code>ThreadingHTTPServer</code>, not asyncio</h2>
+<p>The server does three things concurrently: (a) poll the engine on a timer, (b)
+serve the dashboard + JSON API to browsers, (c) run probe requests to completion.
+<code>ThreadingHTTPServer</code> gives us a thread per HTTP connection with almost no code.
+Probes run in their own daemon threads. The poller runs in its own daemon thread.
+One <code>threading.Lock</code> guards the shared history/bucket state.</p>
+<p>We considered asyncio (probes are I/O-bound) but rejected it: the workload is so
+small that threads are simpler to reason about, and the lock discipline is obvious.
+Asyncio would buy us nothing here and would obscure the code.</p>
+<h2 id="decision-4-measured-vs-inferred-—-a-hard-line">Decision 4: measured vs inferred — a hard line</h2>
+<p>This monitor refuses to blur two kinds of data:</p>
+<ul>
+<li><strong>Measured</strong> — read straight from engine metrics (running, queue, KV, decode
+  rate, TTFT/ITL/E2E averages, bubbles ①②④⑤⑥).</li>
+<li><strong>Inferred / synthesized</strong> —</li>
+<li><strong>Bubble ③</strong> (prefill-starved): the engine has no per-pass token budget, so we
+    <em>infer</em> it from "decode dominant ~10 s with zero prompt tokens."</li>
+<li><strong>Probe requests</strong>: synthetic traffic <em>we</em> inject, because the engine exposes
+    no per-request state (Chapter 6, Trap: the per-request gap).</li>
+</ul>
+<p>The UI labels both. ③'s chip literally says "(inferred)"; the probe table says
+"synthetic requests sent by this server." We think this honesty matters more than
+a prettier number: a dashboard that quietly mixes real and synthetic data trains
+you to distrust it the moment you catch one lie.</p>
+<h2 id="decision-5-probes-are-the-per-request-layer-and-theyre-small">Decision 5: probes are the per-request layer, and they're small</h2>
+<p>Since there's no per-request telemetry, the probe layer <em>is</em> the per-request
+view. We deliberately make probes <strong>small and capped</strong> so they never distort the
+very thing they're measuring:</p>
+<ul>
+<li>≤ <strong>8</strong> concurrent probes (and <code>burst</code> is capped at 8),</li>
+<li>≤ <strong>256</strong> output tokens each,</li>
+<li>a few hundred prompt tokens (the "med" probe is ~700 tokens — representative of a
+  short agent turn, not a stress test).</li>
+</ul>
+<p>The goal is a <em>representative</em> request you can follow, not a load test. Firing
+<code>burst ×4</code> (four at once) is the exception, and it's intentional: it fills the
+engine's 4 running slots so you can <em>watch</em> bubble ① form for real.</p>
+<h2 id="decision-6-the-dashboard-is-the-servers-client">Decision 6: the dashboard is the server's client</h2>
+<p>The server serves <em>and</em> is consumed by a static dashboard (<code>live.html</code> + <code>live.js</code>)
+on the same port. The browser polls <code>/api/snapshot</code> every 0.5 s and redraws.
+There's no build step, no separate frontend deployment — the monitor is one
+process, one URL. (The "static file:// isn't enough" constraint from the original
+requirement is exactly why a local server exists: the page needs a live JSON feed
+and a probe API, which <code>file://</code> can't give it.)</p>
+<h2 id="decision-7-portability-is-a-first-class-contract">Decision 7: portability is a first-class contract</h2>
+<p>We did not want a SGLang-only toy. So the monitor depends on a <strong>logical-signal
+contract</strong> (Chapter 13), not on SGLang's metric names:</p>
+<ul>
+<li>The dashboard reads <em>logical</em> names (<code>running</code>, <code>kvAvail</code>, <code>decodeRate</code>, …).</li>
+<li>A config table maps logical → actual metric name, defaulting to SGLang.</li>
+<li><code>--metrics FILE.json</code> remaps any of them, so a different engine works by editing
+  a table, not by forking the code.</li>
+<li>Missing signals degrade gracefully to <code>—</code>, never a crash.</li>
+</ul>
+<p>That decision is what lets the same 600-line server run against "your" engine,
+whatever it is.</p>
+<h2 id="what-we-didnt-do-and-why">What we <em>didn't</em> do (and why)</h2>
+<ul>
+<li><strong>No Prometheus/Grafana.</strong> You could scrape the engine into Prometheus and build
+  this in Grafana. We chose self-contained because it has zero external moving
+  parts and runs anywhere Python does. (The monitor's aggregation logic is, in
+  effect, the query logic you'd otherwise write as PromQL.)</li>
+<li><strong>No per-request tracing inside the engine.</strong> We can't see into the scheduler, so
+  we don't pretend to. We measure the outside and inject the inside (probes).</li>
+<li><strong>No write path.</strong> The monitor never mutates engine state. The only "writes" are
+  the probe requests, which are normal, bounded traffic.</li>
+</ul>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="06-reading-the-scheduler.html"><span>PREV · chapter 06</span><strong>Reading the scheduler</strong></a><a class="pager-card pager-next" href="08-architecture.html"><span>NEXT · chapter 08</span><strong>Architecture</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

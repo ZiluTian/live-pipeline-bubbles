@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipeline Bubbles — Design & Implementation</title>
+<meta name="description" content="How an LLM inference engine schedules its work — prefill, decode, the KV cache, retraction — and the ~1,100-line monitor built to show it, pass by pass.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body>
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <a class="topbar-brand" href="index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="#contents">Contents</a>
+    <a href="https://github.com/ZiluTian/live-pipeline-bubbles">Source</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<section class="hero">
+  <div class="hero-bubbles" aria-hidden="true"><i class="bub b1"></i><i class="bub b2"></i><i class="bub b3"></i></div>
+  <div class="hero-inner">
+    <div class="hero-eyebrow">A design &amp; implementation book</div>
+    <h1>Pipeline&nbsp;Bubbles</h1>
+    <p class="hero-tag">A book about how an LLM inference engine schedules its work — and about the ~1,100-line monitor built to show you, pass by pass, exactly where it waits.</p>
+    <div class="hero-stats">14 chapters · ~103 min read · one 1,100-line Python file · zero dependencies</div>
+    <div class="hero-cta">
+      <a class="btn solid" href="ch/01-two-phases.html">Start reading <span>→</span></a>
+      <a class="btn ghost" href="#intro">Who this is for ↓</a>
+    </div>
+  </div>
+</section>
+<section class="intro" id="intro">
+<h2>Who this is for</h2>
+<p>Two readers, one book.</p>
+<p><strong>You want to understand LLM serving scheduling.</strong> Part I is a course:
+prefill vs decode, continuous batching and the forward pass, the KV cache and
+the radix tree, chunked prefill and retraction, and the one class of waiting
+the engine cannot see at all. It is written against SGLang v0.5.21 — the
+function names are real and checkable in the source — but the ideas are the
+ideas of any modern serving engine. No monitoring code is required to follow
+it, and the monitor is only ever a lens for what the scheduler does.</p>
+<p><strong>You want to build a live monitor for a running engine.</strong> Parts II and III
+are the story of a zero-dependency Python server that watches a real engine:
+pulls <code>/metrics</code> twice a second, names the scheduling bubbles, injects a
+capped probe layer for the per-request view, and renders it all on one port —
+plus offline replay of recorded sessions.</p>
+<p>If you only skim one thing, read <strong>Chapter 4</strong> (chunked prefill and
+retraction — where the interesting failures live) and <strong>Chapter 14</strong> (the
+mistakes that shaped the design).</p>
+<h2>How to read it</h2>
+<p>The book is linear, but each chapter stands alone. Part I speaks in <em>passes</em>
+(forward passes) and <em>pools</em> (the KV cache); Parts II and III speak in
+metrics, threads, and pixels. Part I's snippets are real excerpts from the
+SGLang v0.5.21 source; the later parts' snippets are real excerpts from
+<a href="https://github.com/ZiluTian/live-pipeline-bubbles/blob/main/server.py" target="_blank" rel="noopener"><code>server.py</code></a> — line numbers may drift as the code evolves, but
+the logic is stable. Where the engine is <em>SGLang</em>, the book says so and shows
+how to adapt for other engines (Chapter 13).</p>
+</section>
+<section class="toc-section" id="contents">
+  <h2 class="sec-title">Contents</h2>
+  <div class="toc-groups">
+<div class="toc-part">
+  <span class="toc-part-num">Part I</span>
+  <span class="toc-part-title">The scheduler</span>
+  <span class="toc-part-desc">How an LLM engine orders its work — passes, pools, queues, gates.</span>
+</div>
+<a class="toc-card" href="ch/01-two-phases.html">
+  <span class="toc-num">01</span>
+  <span class="toc-title">Prefill and decode</span>
+  <span class="toc-blurb">The two phases of a request, why they're different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.</span>
+</a>
+<a class="toc-card" href="ch/02-continuous-batching.html">
+  <span class="toc-num">02</span>
+  <span class="toc-title">Continuous batching &amp; the pass</span>
+  <span class="toc-blurb">Iteration-level scheduling, the scheduler's loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.</span>
+</a>
+<a class="toc-card" href="ch/03-kv-cache.html">
+  <span class="toc-num">03</span>
+  <span class="toc-title">The KV cache</span>
+  <span class="toc-blurb">The fixed pool, its three-way partition, the <code>token_usage</code> trap, and the radix tree that turns yesterday's requests into today's free prefill.</span>
+</a>
+<a class="toc-card" href="ch/04-chunked-prefill-retraction.html">
+  <span class="toc-num">04</span>
+  <span class="toc-title">Chunked prefill &amp; retraction</span>
+  <span class="toc-blurb">The chunk as a pass budget, the three admission gates, what happens when decode runs out of KV, and why retracted requests never re-enter the cache.</span>
+</a>
+<a class="toc-card" href="ch/05-blind-spots.html">
+  <span class="toc-num">05</span>
+  <span class="toc-title">What the scheduler can't see</span>
+  <span class="toc-blurb">The per-request gap, agent-loop tool waits, the boundary of TTFT/ITL/E2E, and why "idle" means two different things on shared engines.</span>
+</a>
+<a class="toc-card" href="ch/06-reading-the-scheduler.html">
+  <span class="toc-num">06</span>
+  <span class="toc-title">Reading the scheduler</span>
+  <span class="toc-blurb">Gauges vs counters vs histograms, TP-rank duplication, label splits, tick semantics, and how each scheduling decision shows up in a metric.</span>
+</a>
+</div>
+<div class="toc-part">
+  <span class="toc-part-num">Part II</span>
+  <span class="toc-part-title">The instrument</span>
+  <span class="toc-part-desc">Building the monitor that shows the scheduler pass by pass.</span>
+</div>
+<a class="toc-card" href="ch/07-design-decisions.html">
+  <span class="toc-num">07</span>
+  <span class="toc-title">Design decisions</span>
+  <span class="toc-blurb">Why a local poller + <code>ThreadingHTTPServer</code>, why stdlib-only, the measured-vs-inferred line, and the probe strategy.</span>
+</a>
+<a class="toc-card" href="ch/08-architecture.html">
+  <span class="toc-num">08</span>
+  <span class="toc-title">Architecture</span>
+  <span class="toc-blurb">The <code>LiveMonitor</code> class, the thread model, the lock, data flow, the snapshot, the HTTP handler, and record &amp; replay.</span>
+</a>
+<a class="toc-card" href="ch/09-metric-aggregation.html">
+  <span class="toc-num">09</span>
+  <span class="toc-title">Metric aggregation</span>
+  <span class="toc-blurb">Parsing Prometheus text, collapsing rank-duplicates, summing label splits, histogram buckets, counter deltas with reset detection.</span>
+</a>
+<a class="toc-card" href="ch/10-bubble-detection.html">
+  <span class="toc-num">10</span>
+  <span class="toc-title">Bubble detection</span>
+  <span class="toc-blurb">The ①–⑥ rules, the thresholds, and why ③ is inferred.</span>
+</a>
+<a class="toc-card" href="ch/11-probe-layer.html">
+  <span class="toc-num">11</span>
+  <span class="toc-title">The probe layer</span>
+  <span class="toc-blurb">Why probes exist, SSE streaming, reasoning models, the TTFT/ITL/E2E math, caps, and the live tail.</span>
+</a>
+</div>
+<div class="toc-part">
+  <span class="toc-part-num">Part III</span>
+  <span class="toc-part-title">The picture</span>
+  <span class="toc-part-desc">The dashboard, the portability contract, and the scars.</span>
+</div>
+<a class="toc-card" href="ch/12-the-dashboard.html">
+  <span class="toc-num">12</span>
+  <span class="toc-title">The dashboard</span>
+  <span class="toc-blurb">The four canvas panels, chips, bubble strip, probe table + tail, the replay transport, the walkthrough card, and the drawing choices.</span>
+</a>
+<a class="toc-card" href="ch/13-portability.html">
+  <span class="toc-num">13</span>
+  <span class="toc-title">Portability</span>
+  <span class="toc-blurb">Pointing it at another model/host, the logical-signal contract, the <code>--metrics</code> mapping, and graceful degradation.</span>
+</a>
+<a class="toc-card" href="ch/14-pitfalls-and-lessons.html">
+  <span class="toc-num">14</span>
+  <span class="toc-title">Pitfalls &amp; lessons</span>
+  <span class="toc-blurb">Every bug that mattered — including a <code>deque</code> that doesn't slice — and the design choice each one forced.</span>
+</a>
+</div>
+  </div>
+</section>
+<section class="intro" id="honesty">
+<h2>A note on honesty</h2>
+<p>This book keeps a hard line between <strong>measured</strong> (read straight from engine
+metrics) and <strong>inferred</strong> (derived or synthesized). Bubble ③ and the probe
+requests are the two things that are not direct engine telemetry, and the UI
+labels both. Chapter 7 makes the case for that boundary; Chapter 14 shows
+where blurring it would have produced quietly wrong numbers. The same line
+runs through Part I: a claim about the scheduler is either quoted from the
+source, measured from the metrics, or labeled as a model — and the book says
+which one it is.</p>
+</section>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · one 1,100-line Python file, zero dependencies</span>
+</footer>
+</body>
+</html>

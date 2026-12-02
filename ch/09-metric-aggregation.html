@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>09 · Metric aggregation — Pipeline Bubbles</title>
+<meta name="description" content="Parsing Prometheus text, collapsing rank-duplicates, summing label splits, histogram buckets, counter deltas with reset detection.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="09">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch active" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#parsing-the-exposition-format">Parsing the exposition format</a><a class="side-h2" href="#the-two-axis-label-problem">The two-axis label problem</a><a class="side-h2" href="#histogram-buckets">Histogram buckets</a><a class="side-h2" href="#the-logical-name-layer">The logical-name layer</a><a class="side-h2" href="#counters-→-window-rates">Counters → window rates</a><a class="side-h2" href="#invariants-as-cheap-tests">Invariants, as cheap tests</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part II · Chapter 09 · 7 min read</div>
+  <h1>Metric aggregation</h1>
+  <p class="chapter-blurb">Parsing Prometheus text, collapsing rank-duplicates, summing label splits, histogram buckets, counter deltas with reset detection.</p>
+  <p class="dropcap">Chapter 6 defined <em>what</em> each signal means. This chapter is the machinery that
+turns raw Prometheus text into one engine-level point per poll: parse, fold the
+labels, and convert counters into window rates. All of it is a few pure
+functions around <code>LiveMonitor._poll()</code> — no state beyond the previous sample.</p>
+<h2 id="parsing-the-exposition-format">Parsing the exposition format</h2>
+<p>Prometheus text is line-oriented and boring, which is exactly why we hand-roll
+it instead of pulling in <code>prometheus_client</code>:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">LINE_RE</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s1">'^([a-zA-Z_:][\w:]*)(?:\{(.*)\})? ([-]?[\d.eE+]+|nan)$'</span><span class="p">)</span>
+</pre></div>
+</pre></div>
+<p>One regex covers everything we meet in practice:</p>
+<ul>
+<li>the metric name (including <code>:</code> — reserved for recorded-rule metrics),</li>
+<li>an <em>optional</em> <code>{k="v",k2="v2"}</code> label block,</li>
+<li>the value: integer, float, scientific notation, or <code>nan</code>.</li>
+</ul>
+<p>Lines starting with <code>#</code> (HELP/TYPE comments) are skipped, and anything that
+doesn't match the regex is skipped. Unknown metric names are dropped, not
+warned: the <code>KIND</code> table built from the <code>LOGICAL</code> config (below) <em>is</em> the
+whitelist, so a metrics dump with hundreds of series costs us only the lines we
+care about.</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">_parse_collapsed</span><span class="p">(</span><span class="n">text</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Series-level parse: {(name, canon): value} with rank-dup collapsed (max)."""</span>
+    <span class="n">series</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="n">text</span><span class="o">.</span><span class="n">splitlines</span><span class="p">():</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">line</span> <span class="ow">or</span> <span class="n">line</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="s1">'#'</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="n">m</span> <span class="o">=</span> <span class="n">LINE_RE</span><span class="o">.</span><span class="n">match</span><span class="p">(</span><span class="n">line</span><span class="p">)</span>
+        <span class="o">...</span>
+</pre></div>
+</pre></div>
+<h2 id="the-two-axis-label-problem">The two-axis label problem</h2>
+<p>This is the part that breaks naive scrapers. A single metric name can be
+split across label values in <strong>two different ways</strong> that demand <strong>opposite
+aggregations</strong>:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>axis</th>
+<th>example</th>
+<th>relationship</th>
+<th>correct fold</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>rank duplication</strong></td>
+<td><code>num_running_reqs{tp_rank="0"}</code>, <code>{tp_rank="1"}</code></td>
+<td>the <em>same</em> logical value, reported by each TP rank</td>
+<td><strong>max</strong> (they agree)</td>
+</tr>
+<tr>
+<td><strong>population split</strong></td>
+<td><code>inter_token_latency_seconds_count{is_streaming="true"}</code>, <code>{is_streaming="false"}</code></td>
+<td><em>disjoint</em> subsets of events</td>
+<td><strong>sum</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>Sum everything and you double the rank-duplicated gauges. Max everything and
+you throw away half of every label-split population. The rule we use:</p>
+<ol>
+<li><strong>Strip the rank labels</strong> — <code>tp_rank</code>, <code>pp_rank</code>, <code>moe_ep_rank</code>, <code>dp_rank</code>,
+   <code>pid</code>. Those labels never change the logical value; they only mark which
+   rank reported it.</li>
+<li>Group the remaining lines by <code>(name, canonical_labels)</code> — the canonical
+   string is the label block with rank labels removed.</li>
+<li>Within one <code>(name, canon)</code> group, <strong>take the max</strong> — that's the rank
+   duplicate. Max is safe even if ranks drift a tick apart (e.g. one rank's
+   sample is a poll behind): the max can't under-count a gauge that all ranks
+   agree on, and it won't double it.</li>
+<li>Across different canonicals for the same name, <strong>sum</strong> — that's the
+   population split (streaming vs not, endpoint variants).</li>
+</ol>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">RANK_LABELS</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'tp_rank'</span><span class="p">,</span> <span class="s1">'pp_rank'</span><span class="p">,</span> <span class="s1">'moe_ep_rank'</span><span class="p">,</span> <span class="s1">'dp_rank'</span><span class="p">,</span> <span class="s1">'pid'</span><span class="p">}</span>
+<span class="o">...</span>
+        <span class="n">key</span> <span class="o">=</span> <span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">canon</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">series</span><span class="p">:</span>
+            <span class="n">series</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">series</span><span class="p">[</span><span class="n">key</span><span class="p">],</span> <span class="n">val</span><span class="p">)</span>   <span class="c1"># rank duplicate</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">series</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span>
+</pre></div>
+</pre></div>
+<p>A worked example (TP=2, one poll):</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>sglang:num_running_reqs{tp_rank=&quot;0&quot;} 4
+sglang:num_running_reqs{tp_rank=&quot;1&quot;} 4
+sglang:inter_token_latency_seconds_count{is_streaming=&quot;true&quot;,tp_rank=&quot;0&quot;}  4123
+sglang:inter_token_latency_seconds_count{is_streaming=&quot;true&quot;,tp_rank=&quot;1&quot;}  4123
+sglang:inter_token_latency_seconds_count{is_streaming=&quot;false&quot;,tp_rank=&quot;0&quot;} 12
+sglang:inter_token_latency_seconds_count{is_streaming=&quot;false&quot;,tp_rank=&quot;1&quot;} 12
+   →  num_running_reqs                = max(4,4)                  = 4
+   →  itl count  (streaming)          = max(4123,4123)            = 4123
+   →  itl count  (non-streaming)      = max(12,12)                = 12
+   →  inter_token_latency_seconds_count = 4123 + 12               = 4135
+</pre></div>
+<p>If you ever see "exactly 2× too high" numbers on a TP engine, you've summed
+axis 1; if every second is missing from a rate, you've maxed axis 2.</p>
+<h2 id="histogram-buckets">Histogram buckets</h2>
+<p>Histogram <code>_bucket</code> lines carry their edge in a <strong>quoted</strong> label:
+<code>le="0.1"</code>, <code>le="1.0"</code>, <code>le="+Inf"</code>. Two traps live there: the quotes, and
+<code>+Inf</code>, which is a string, not a number.</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">_le_from_labels</span><span class="p">(</span><span class="n">canon</span><span class="p">):</span>
+    <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">canon</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">','</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">p</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'le='</span><span class="p">):</span>
+            <span class="n">v</span> <span class="o">=</span> <span class="n">p</span><span class="p">[</span><span class="mi">3</span><span class="p">:]</span><span class="o">.</span><span class="n">strip</span><span class="p">(</span><span class="s1">'"'</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">(</span><span class="s2">"'"</span><span class="p">)</span>
+            <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'inf'</span><span class="p">)</span> <span class="k">if</span> <span class="n">v</span> <span class="o">==</span> <span class="s1">'+Inf'</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">v</span><span class="p">)</span>
+    <span class="k">return</span> <span class="kc">None</span>
+</pre></div>
+</pre></div>
+<p><code>aggregate()</code> folds buckets the same way gauges fold: sum the count for a
+given <code>le</code> across the label split, then sort with <code>+Inf</code> last:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">pts</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">arr</span><span class="o">.</span><span class="n">items</span><span class="p">(),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">p</span><span class="p">:</span> <span class="p">(</span><span class="n">p</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'inf'</span><span class="p">),</span> <span class="n">p</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span>
+</pre></div>
+</pre></div>
+<p>The monitor's current panels use <code>_count</code>/<code>_sum</code> (Chapter 9's rates); the
+bucket arrays are kept on the point so quantile estimates (p50/p95 of TTFT,
+say) are a one-function change away.</p>
+<h2 id="the-logical-name-layer">The logical-name layer</h2>
+<p>Nothing downstream of the parser ever sees <code>sglang:*</code>. Everything goes through
+a logical name:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">LOGICAL</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s1">'running'</span><span class="p">:</span>       <span class="p">(</span><span class="s1">'sglang:num_running_reqs'</span><span class="p">,</span> <span class="s1">'gauge'</span><span class="p">),</span>
+    <span class="s1">'kvAvail'</span><span class="p">:</span>       <span class="p">(</span><span class="s1">'sglang:kv_available_tokens'</span><span class="p">,</span> <span class="s1">'gauge'</span><span class="p">),</span>
+    <span class="s1">'itlC'</span><span class="p">:</span>          <span class="p">(</span><span class="s1">'sglang:inter_token_latency_seconds_count'</span><span class="p">,</span> <span class="s1">'hist_c'</span><span class="p">),</span>
+    <span class="o">...</span>
+<span class="p">}</span>
+</pre></div>
+</pre></div>
+<p>From this table, <code>_rebuild_maps()</code> derives:</p>
+<ul>
+<li><code>KIND</code> — actual metric name → kind (<code>gauge</code> / <code>counter</code> / <code>hist_c</code> /
+  <code>hist_s</code>), which is the parser's whitelist, and</li>
+<li><code>HIST_NAMES</code> — the histogram base names, so <code>&lt;base&gt;_bucket</code> lines are
+  recognized even though the <code>_count</code>/<code>_sum</code> names are the ones configured.</li>
+</ul>
+<p><code>_make_point()</code> then reads values through a single indirection:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">G</span><span class="p">(</span><span class="n">logical</span><span class="p">):</span>
+    <span class="k">return</span> <span class="n">g</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">LOGICAL</span><span class="p">[</span><span class="n">logical</span><span class="p">][</span><span class="mi">0</span><span class="p">])</span>
+</pre></div>
+</pre></div>
+<p>This is the whole portability mechanism (Chapter 13): a different engine is a
+different <em>table</em>, not a different <em>program</em>. It also means that when SGLang
+renames a metric in a release, the fix is one line in one dict.</p>
+<p><code>load_metrics_override(path)</code> merges a JSON file of
+<code>{"logical": "actual_name"}</code> into <code>LOGICAL</code> — unknown logical names are
+warned and ignored, and only the names you list are changed.</p>
+<h2 id="counters-→-window-rates">Counters → window rates</h2>
+<p>A point is not just the latest gauges; it's the <em>change</em> since the last poll.
+Three helpers do it, and every one of them is defensive by design:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">dt</span> <span class="o">=</span> <span class="n">now</span> <span class="o">-</span> <span class="n">prev_ts</span>        <span class="c1"># measured, not assumed — a slow poll gets a wider window</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">delta</span><span class="p">(</span><span class="n">logical</span><span class="p">):</span>
+    <span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">prev_c</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">LOGICAL</span><span class="p">[</span><span class="n">logical</span><span class="p">][</span><span class="mi">0</span><span class="p">]),</span> <span class="n">g</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">LOGICAL</span><span class="p">[</span><span class="n">logical</span><span class="p">][</span><span class="mi">0</span><span class="p">])</span>
+    <span class="k">if</span> <span class="n">a</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">b</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">d</span> <span class="o">=</span> <span class="n">b</span> <span class="o">-</span> <span class="n">a</span>
+    <span class="k">return</span> <span class="n">d</span> <span class="k">if</span> <span class="n">d</span> <span class="o">&gt;=</span> <span class="mi">0</span> <span class="k">else</span> <span class="kc">None</span>     <span class="c1"># counter reset (engine restart)</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">rate</span><span class="p">(</span><span class="n">logical</span><span class="p">):</span>
+    <span class="n">d</span> <span class="o">=</span> <span class="n">delta</span><span class="p">(</span><span class="n">logical</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">d</span> <span class="o">/</span> <span class="n">dt</span> <span class="k">if</span> <span class="n">d</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">hist_avg</span><span class="p">(</span><span class="n">c_logical</span><span class="p">,</span> <span class="n">s_logical</span><span class="p">):</span>
+    <span class="n">ca</span><span class="p">,</span> <span class="n">sa</span> <span class="o">=</span> <span class="n">delta</span><span class="p">(</span><span class="n">c_logical</span><span class="p">),</span> <span class="n">delta</span><span class="p">(</span><span class="n">s_logical</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">ca</span> <span class="ow">and</span> <span class="n">ca</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">sa</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">sa</span> <span class="o">/</span> <span class="n">ca</span>
+    <span class="k">return</span> <span class="kc">None</span>
+</pre></div>
+</pre></div>
+<p>Notes on the choices:</p>
+<ul>
+<li><strong><code>dt</code> is measured from the timestamps of consecutive points</strong>, not assumed
+  to be the poll interval. If a poll takes 3 s because the engine is slow, the
+  window is 3 s and the rate stays correct.</li>
+<li><strong>Negative counter deltas become <code>null</code>, not negative rates.</strong> A counter
+  going backwards means the engine (re)started; the window has no data, and the
+  UI shows <code>—</code>. (Chapter 14, pitfall 9.)</li>
+<li><strong><code>hist_avg</code> guards <code>count &gt; 0</code></strong>: Δsum/Δcount is undefined when no events
+  were observed in the window — and that happens a lot for ITL while the
+  engine is idle.</li>
+</ul>
+<p>And the two rates that carry the dashboard:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="s1">'decodeRate'</span><span class="p">:</span>  <span class="n">rate</span><span class="p">(</span><span class="s1">'itlC'</span><span class="p">),</span>        <span class="c1"># ITL samples tick once per generated token</span>
+<span class="s1">'promptTokRate'</span><span class="p">:</span> <span class="n">rate</span><span class="p">(</span><span class="s1">'promptTok'</span><span class="p">),</span> <span class="c1"># batched at completion — spikes are real</span>
+</pre></div>
+</pre></div>
+<p><code>decodeRate</code> is the engine's heartbeat (Chapter 6, Trap 1): every generated
+token across every request adds exactly one <code>inter_token_latency</code> sample, so
+its per-second delta <em>is</em> decode tokens/second. <code>promptTokRate</code> keeps the same
+math even though its signal is spiky — because the spikiness is the data: a
+prompt-token counter that jumps 3,400 in one window is a completed ~3,400-token
+request (bubble ④), not a bug.</p>
+<p>The point that results:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="k">return</span> <span class="p">{</span>
+    <span class="s1">'ts'</span><span class="p">:</span> <span class="n">now</span><span class="p">,</span>
+    <span class="s1">'running'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'running'</span><span class="p">),</span> <span class="s1">'queue'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'queue'</span><span class="p">),</span>
+    <span class="s1">'kvUsed'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'kvUsed'</span><span class="p">),</span> <span class="s1">'kvTotal'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'kvTotal'</span><span class="p">),</span>
+    <span class="s1">'kvAvail'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'kvAvail'</span><span class="p">),</span> <span class="s1">'kvEvict'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'kvEvict'</span><span class="p">),</span>
+    <span class="s1">'usage'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'usage'</span><span class="p">),</span> <span class="s1">'genThroughput'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'genThroughput'</span><span class="p">),</span>
+    <span class="s1">'hitRate'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'hitRate'</span><span class="p">),</span> <span class="s1">'retracted'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'retracted'</span><span class="p">),</span>
+    <span class="s1">'decodeSeqLens'</span><span class="p">:</span> <span class="n">G</span><span class="p">(</span><span class="s1">'decodeSeqLens'</span><span class="p">),</span>
+    <span class="o">**</span><span class="n">win</span><span class="p">,</span>   <span class="c1"># dt, completions, avgE2E, ttftEvents, avgTTFT, avgITL, avgQueue,</span>
+             <span class="c1"># decodeRate, promptTokRate, genTokRate, cachedRate, evictRate,</span>
+             <span class="c1"># idleFrac, retractedDelta</span>
+<span class="p">}</span>
+</pre></div>
+</pre></div>
+<h2 id="invariants-as-cheap-tests">Invariants, as cheap tests</h2>
+<p>Because the parsing is hand-rolled, we hold it against invariants that <em>must</em>
+hold, and check them by eye when anything looks wrong:</p>
+<ol>
+<li><strong>KV partition identity</strong>: <code>kvUsed + kvEvict + kvAvail == kvTotal</code> at every
+   point. One poll, verified to the token. If this ever breaks, a parser bug
+   is summing a label split it shouldn't (or the engine changed semantics).</li>
+<li><strong><code>running ≤ max_running</code></strong> from <code>/get_server_info</code>. Violation → rank
+   misfold.</li>
+<li><strong>Rank agreement</strong>: with the fold in place, <code>max == any rank</code> for a gauge;
+   if you see sawtooth on a gauge that should be smooth, the two axes are
+   confused.</li>
+<li><strong>Idle ⇒ zero rates</strong>: when <code>running == 0</code> for a while, <code>decodeRate</code> and
+   <code>promptTokRate</code> settle to 0. Non-zero idle rates mean stale-counter math.</li>
+</ol>
+<p>These four checks have caught every aggregation bug this project has had —
+cheaper than any unit test suite, because they run against the real engine.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="08-architecture.html"><span>PREV · chapter 08</span><strong>Architecture</strong></a><a class="pager-card pager-next" href="10-bubble-detection.html"><span>NEXT · chapter 10</span><strong>Bubble detection</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

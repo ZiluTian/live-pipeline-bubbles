@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>04 · Chunked prefill &amp; retraction — Pipeline Bubbles</title>
+<meta name="description" content="The chunk as a pass budget, the three admission gates, what happens when decode runs out of KV, and why retracted requests never re-enter the cache.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="04">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch active" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#why-the-prefill-is-chopped">Why the prefill is chopped</a><a class="side-h2" href="#the-lifecycle-of-a-chunked-request">The lifecycle of a chunked request</a><a class="side-h2" href="#the-three-admission-gates">The three admission gates</a><a class="side-h2" href="#what-happens-when-decode-runs-out-of-kv">What happens when decode runs out of KV</a><a class="side-h2" href="#why-retracted-kv-isnt-stashed-in-the-tree">Why retracted KV isn&#x27;t stashed in the tree</a><a class="side-h2" href="#what-each-of-the-two-failure-modes-costs-observed">What each of the two failure modes costs, observed</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part I · Chapter 04 · 7 min read</div>
+  <h1>Chunked prefill &amp; retraction</h1>
+  <p class="chapter-blurb">The chunk as a pass budget, the three admission gates, what happens when decode runs out of KV, and why retracted requests never re-enter the cache.</p>
+  <p class="dropcap">Chapters 2 and 3 gave us the pass and the pool. This chapter is where they
+collide: the two failure modes of a busy scheduler — <strong>new prefill that
+can't be admitted</strong>, and <strong>running decode that can't fit its next step</strong>. The
+monitor's bubbles ② and ④ and the retraction tick are direct observations of
+this machinery, so this is the chapter to read if you read only one.</p>
+<h2 id="why-the-prefill-is-chopped">Why the prefill is chopped</h2>
+<p>One 50,000-token prompt prefilled whole would be one pass that lasts long
+enough to stall every running decoder for the entire prefill. Chunked
+prefill caps the prefill half of a pass at <code>chunked_prefill_size</code> tokens —
+<strong>4,096</strong> on the reference engine — and the chunk <em>is</em> the prefill budget of
+a pass: a hard token budget, like the slot cap is a request budget.</p>
+<p>It is a pure ITL/throughput knob. Smaller chunk → smoother decode (shorter
+prefill passes) at the cost of more pass overhead per prompt; larger chunk →
+less overhead, longer decode stalls. A configuration value, not a constant
+of physics — which is why the monitor reads it from
+<code>/get_server_info</code> (and why ②'s gate, <code>free &lt; chunk</code>, uses the <em>engine's</em>
+number, not a hardcoded one).</p>
+<p>Note what chunking does <em>not</em> change: the total prefill work. A 9,000-token
+prompt is still 9,000 tokens of compute — it just arrives as 4,096 + 4,096
++ 808, three passes instead of one.</p>
+<h2 id="the-lifecycle-of-a-chunked-request">The lifecycle of a chunked request</h2>
+<p>SGLang keeps at most one in-flight chunked request at a time
+(<code>self.chunked_req</code> in <code>scheduler.py</code>). Its life, pass by pass:</p>
+<ol>
+<li><strong>Admission.</strong> <code>PrefillAdder.add_one_req()</code> (the next section)
+   charges the first chunk against the budgets; the request is pulled out of
+   <code>waiting_queue</code> and parked as <code>chunked_req</code>. It is <em>not</em> in
+   <code>running_batch</code> yet — remember, "running" means "decoding right now."</li>
+<li><strong>Each pass, the chunk re-enters first.</strong> In
+   <code>_get_new_batch_prefill_raw()</code>, an in-flight chunk is added
+   (<code>adder.add_chunked_req()</code>) <em>before</em> the waiting queue is even
+   considered — the comment in the source: an in-flight prefill "must
+   proceed regardless." The previous chunk's KV is stashed into the radix
+   tree (<code>stash_chunked_request</code> → <code>cache_unfinished_req</code>) so that, if this
+   request is ever retracted, the already-computed prefix is still
+   re-matchable.</li>
+<li><strong>Completion.</strong> When the last chunk lands, the request's prompt is fully
+   cached. On the next iteration, <code>get_next_batch_to_run()</code> filters the
+   prefill batch and merges the survivor into <code>running_batch</code>
+   (<code>merge_batch()</code>) — from that pass on it is a decoder (Chapter 2).</li>
+</ol>
+<p>The "proceed regardless" rule is the one that separates the two KV
+failure modes: <strong>an in-flight prefill is never blocked by the ② gate.</strong> ②
+blocks <em>new</em> admissions — "can the next chunk fit?" — while an admitted
+chunk's continuation keeps running even if the free band drops below a chunk
+behind it.</p>
+<h2 id="the-three-admission-gates">The three admission gates</h2>
+<p>When there is no in-flight chunk, <code>_get_new_batch_prefill_raw()</code> builds a
+<code>PrefillAdder</code> (<code>schedule_policy.py</code>) and walks the <code>waiting_queue</code> in policy
+order (fcfs on the reference engine), calling <code>add_one_req()</code> on each. Three
+gates decide for each candidate:</p>
+<ol>
+<li><strong>The slot cap.</strong> <code>get_num_allocatable_reqs()</code> — the running batch can
+   grow only while the request pool (and <code>max_running_requests</code>) allows. At
+   the cap, <code>batch_is_full</code> is set and the walk stops; the rest of the queue
+   waits. (This is ①, on the machinery side.)</li>
+<li><strong>The memory budget.</strong> The pool must hold the candidate's <em>new</em> tokens —
+   the uncached suffix of its prompt, page-aligned — <strong>plus a reservation
+   for its future decode</strong>: <code>min(remaining max_new_tokens, clip) ×
+   new_token_ratio</code> per request, and the same reservation for every request
+   already running (<code>_get_running_request_total_token_offset</code>).
+   <code>new_token_ratio</code> is the scheduler's estimate of how much growth to
+   expect; it starts at a configured default, is pushed up after a
+   retraction (pessimism: the pool just proved it was oversold), and decays
+   back on every step (<code>NewTokenRatioTracker</code>). The budget also allows the
+   allocator to evict cached tokens to make room — the soft band of
+   Chapter 3 is part of the budget, not a separate savings account.</li>
+<li><strong>The chunk budget.</strong> <code>rem_chunk_tokens</code> — the prefill half of this pass
+   is capped at one chunk (4,096 tokens); several short prompts can be packed
+   up to the budget, but a long prompt takes only what fits and becomes the
+   next pass's <code>chunked_req</code>.</li>
+</ol>
+<p>The memory gate is the ② gate: when <code>add_one_req</code> comes back <code>NO_TOKEN</code> —
+free (plus evictable) tokens can't cover even the head candidate's chunk —
+the walk stops, nothing is admitted, and the queue waits. The monitor's ②
+rule, <code>kvAvail &lt; chunk</code>, is the observable shadow of this test.</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>admit(request) =
+    running_batch has a free slot          (gate 1)
+  AND free KV + evictable KV covers
+        chunk(prompt) + new_token_ratio × future decode
+      (for it, and for every running request)  (gate 2)
+  AND the pass&#x27;s prefill budget still fits it  (gate 3)
+</pre></div>
+<h2 id="what-happens-when-decode-runs-out-of-kv">What happens when decode runs out of KV</h2>
+<p>Admission failures are gentle (the queue waits). The other failure mode is not
+gentle: a running decode batch that <strong>cannot afford its own next tokens</strong>.
+Every iteration, before the decode pass runs, <code>update_running_batch()</code> asks
+<code>check_decode_mem()</code> (<code>schedule_batch.py</code>): can the allocator cover
+<code>new_tokens_required_next_decode()</code> — one token per running request,
+page-aligned? If not, <code>retract_decode()</code> runs:</p>
+<ol>
+<li><strong>Order the victims.</strong> <code>retraction_policy = "length"</code> on the reference
+   engine: requests are sorted by <code>(len(output_ids), -len(origin_input_ids))</code>
+   — <strong>longest output first</strong> — because retracted requests must re-prefill,
+   and the one with the most <em>generated</em> KV loses the most by re-entering
+   the queue. (A priority policy exists; length is the default.)</li>
+<li><strong>Release without caching.</strong> Each victim's KV is freed
+   (<code>release_req(..., is_insert=False)</code>) — deliberately <em>not</em> inserted into
+   the radix tree. The comment in the source says why: <em>"we need the space
+   instantly."</em> Stashing it would keep it locked (or evictable-but-present)
+   while the pool needs exactly those rows now; <code>evict_from_tree_cache()</code>
+   pre-evicts LRU cached entries to guarantee the space.</li>
+<li><strong>Re-queue.</strong> The victims go back to <code>waiting_queue</code>
+   (<code>_add_request_to_queue(req, is_retracted=True)</code>) — they will re-prefill
+   their uncached prefix on a later pass, now competing in the queue like
+   anyone else. <code>retracted_stain</code> marks them: their <code>cached_tokens</code>
+   accounting stops, so cache-hit statistics stay honest about what was
+   actually reused.</li>
+<li><strong>Pay the price in pessimism.</strong> <code>new_token_ratio</code> jumps up
+   (<code>estimate_new_token_ratio_after_retract</code>), which makes <em>every</em> future
+   admission more conservative until the tracker decays it back. The pool
+   just proved it was oversold; the scheduler raises the reserve.</li>
+</ol>
+<p>The loop re-checks <code>check_decode_mem()</code> after each victim, and keeps at least
+one request alive no matter what. If even the last remaining request can't
+fit, it is <em>aborted</em> with a 500 ("Out of memory even after retracting all
+other requests") rather than crashing the scheduler.</p>
+<p>The dashboard sees retraction as: <code>num_running_reqs</code> drops while
+<code>num_retracted_reqs</code> ticks up (the walk-through's detector uses exactly that
+gauge to tell "a request left because it finished" from "a request was
+pushed out"), then ① ticks as the victim re-queues, and a moment later a ④
+prompt-token jump as it re-prefills. One retraction, three bubbles, in
+sequence.</p>
+<h2 id="why-retracted-kv-isnt-stashed-in-the-tree">Why retracted KV isn't stashed in the tree</h2>
+<p>It is the most counterintuitive line in the mechanism, so it gets its own
+paragraph. The radix tree exists to make <em>recomputed</em> work cheap — its whole
+value is that entries can be evicted and re-prefilled later. But a retracted
+request's KV is not "old prefix worth keeping": it is <em>the pool's free space
+right now</em>. Keeping it (even as evictable) would hold the very rows the
+allocator is failing to find. So it is discarded, and the request re-prefills
+on re-admission — hitting only what <em>other</em> requests happen to have cached.
+The trade is deliberate: correctness of the pool beats the retracted
+request's re-entry cost. (In decode-disaggregated deployments the retracted
+KV is instead offloaded to host memory so the request can resume without
+recompute — a different mode, not the one this book's engine runs.)</p>
+<h2 id="what-each-of-the-two-failure-modes-costs-observed">What each of the two failure modes costs, observed</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th></th>
+<th>admission blocked (②)</th>
+<th>decode OOM (retraction)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>trigger</td>
+<td><code>free &lt; chunk</code> for the head candidate</td>
+<td>next decode step doesn't fit</td>
+</tr>
+<tr>
+<td>who pays</td>
+<td>the <em>waiting</em> queue (① grows)</td>
+<td><em>running</em> requests (pushed back)</td>
+</tr>
+<tr>
+<td>data lost</td>
+<td>nothing (they haven't started)</td>
+<td>the victim's generated KV (re-prefill)</td>
+</tr>
+<tr>
+<td>visible as</td>
+<td>② + ①, queue time climbs</td>
+<td>retraction tick → ① → ④ re-prefill spike</td>
+</tr>
+<tr>
+<td>scheduler's posture</td>
+<td>wait (the budget may free up)</td>
+<td>act now (free space, raise the reserve)</td>
+</tr>
+</tbody>
+</table></div>
+<p>Both are admissions control at different altitudes: ② asks "should a new
+request start?" and retraction asks "should a running request stop,
+temporarily?" The monitor labels the second one visibly, because a request
+that <em>disappears from the running batch without finishing</em> is otherwise
+indistinguishable from a completion — and it isn't one.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="03-kv-cache.html"><span>PREV · chapter 03</span><strong>The KV cache</strong></a><a class="pager-card pager-next" href="05-blind-spots.html"><span>NEXT · chapter 05</span><strong>What the scheduler can't see</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

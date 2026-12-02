@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>08 · Architecture — Pipeline Bubbles</title>
+<meta name="description" content="The LiveMonitor class, the thread model, the lock, data flow, the snapshot, the HTTP handler, and record &amp; replay.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="08">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch active" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#the-pieces">The pieces</a><a class="side-h2" href="#the-thread-model">The thread model</a><a class="side-h2" href="#the-one-lock">The one lock</a><a class="side-h2" href="#data-flow-one-cycle">Data flow, one cycle</a><a class="side-h2" href="#the-http-handler">The HTTP handler</a><a class="side-h2" href="#recording-and-replay">Recording and replay</a><a class="side-h2" href="#why-one-class-and-not-a-framework">Why one class and not a framework</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part II · Chapter 08 · 10 min read</div>
+  <h1>Architecture</h1>
+  <p class="chapter-blurb">The <code>LiveMonitor</code> class, the thread model, the lock, data flow, the snapshot, the HTTP handler, and record &amp; replay.</p>
+  <p class="dropcap">The whole server is one class, <code>LiveMonitor</code>, plus an HTTP handler it builds and
+three threads. This chapter walks the structure top to bottom.</p>
+<h2 id="the-pieces">The pieces</h2>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>LiveMonitor
+ ├── state
+ │    ├── history:  deque[point]   (maxlen ~2400, ~20 min @ 2 Hz)
+ │    ├── gauges, buckets          (latest aggregated series)
+ │    ├── last_counters, last_hist (previous sample, for deltas)
+ │    ├── server_info, model_id
+ │    ├── probes, probe_order, probe_seq
+ │    └── lock: threading.Lock
+ ├── engine side
+ │    ├── refresh_server_info()    GET /get_server_info + /v1/models
+ │    └── _poll()                  GET /metrics -&gt; aggregate -&gt; _make_point
+ ├── analysis
+ │    ├── _make_point()            counters/histograms -&gt; window rates/averages
+ │    ├── _flag_point()            b1..b6 flags per point
+ │    └── bubbles()                latest flags + human-readable notes
+ ├── probes
+ │    ├── start_probe() / _run_probe() / probe_summaries() / probe_tail()
+  ├─ record / replay
+  │    ├─ _rec_fh                (open JSONL; one raw line per successful poll)
+  │    ├─ ReplaySource           (trace index: (ts, byte_offset) per record)
+  │    ├─ _replay_load()         (pre-ingests the whole trace -&gt; points array)
+  │    ├─ _detect_steps()        (recorded points -&gt; walkthrough steps: arrival/queue/decode/...)
+  │    ├─ _replay_pump()         (advances the playback cursor on the recorded clock)
+  │    └─ replay_control()       (play/pause/speed/seek, all under the lock)
+ └── serving
+      ├── snapshot(mode)           the JSON the browser consumes (live or replay half;
+                                   replay adds replay state &amp; steps)
+      ├── live_step()              the current scheduling situation for the live narration
+                                   card: last two points judged by the replay detector’s event rules
+      └── make_handler()           ThreadingHTTPServer handler: /live + /replay (+ / picker),
+                                   /api/snapshot?mode=..., probes (live half), /api/replay (replay half)
+</pre></div>
+<h2 id="the-thread-model">The thread model</h2>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>                ┌──────────────────────────────────────────────┐
+  main thread   │  start()  -&gt;  refresh_server_info()          │
+                │  then serve_forever() on ThreadingHTTPServer │
+                └───────────────────┬──────────────────────────┘
+                                    │ spawns per request
+        ┌───────────────────────────┼───────────────────────────┐
+        │                           │                           │
+  poll thread (daemon)        HTTP thread (one per     probe thread (daemon,
+  _poll_loop()                browser/API connection)  one per probe)
+   every poll s:              do_GET / do_POST         _run_probe()
+   _poll()  ──────────────►   snapshot()               reads the SSE stream
+                          (all under self.lock)         until [DONE]
+</pre></div>
+<p>Three independent worlds, one shared object:</p>
+<ol>
+<li><strong>Poll thread</strong> — the only thing that <em>produces</em> points. It fetches <code>/metrics</code>,
+   aggregates, builds a point, flags it, and appends to <code>history</code>.</li>
+<li><strong>HTTP threads</strong> — the only thing that <em>consumes</em> state. <code>snapshot()</code> reads a
+   consistent copy under the lock and ships JSON. The static-file routes and the
+   probe API are here too.</li>
+<li><strong>Probe threads</strong> — each owns one synthetic request, streaming it to
+   completion and recording its own <code>ttft/itl/e2e/text</code>. They write only to
+   <code>self.probes[pid]</code>, which other threads read (also under the lock for the
+   counter fields, but a probe's own fields are effectively owned by its thread).</li>
+</ol>
+<p>In <strong>replay mode</strong> the poll thread is replaced by a fourth world: a <strong>replay
+pump</strong> thread that advances the playback cursor on the recorded clock (a
+<code>bisect</code> over the trace's timestamps every 100 ms), while a one-shot
+<strong>replay loader</strong> thread pre-ingests the whole trace into a points array before
+serving starts. The HTTP threads and the lock are unchanged — <code>snapshot()</code>
+just reads "up to the cursor" instead of "up to now".</p>
+<h2 id="the-one-lock">The one lock</h2>
+<p><code>self.lock</code> guards the shared mutable state the poll thread writes and the HTTP
+threads read: <code>history</code>, <code>gauges</code>, <code>buckets</code>, <code>last_counters</code>, <code>last_hist</code>,
+<code>last_poll_ok/at</code>, and the probe bookkeeping (<code>probes</code>, <code>probe_order</code>,
+<code>probe_seq</code>).</p>
+<p>The discipline is simple:</p>
+<ul>
+<li><strong>Producer (poll):</strong> acquire, swap in the new aggregates, build the point, append,
+  release. The point is built <em>inside</em> the critical section so a reader never sees
+  a half-updated state.</li>
+<li><strong>Consumer (snapshot):</strong> acquire, deep-copy the latest point and the tail of
+  history (<code>dict(h)</code> per point), build the probe summaries, release. The copies are
+  what get serialized, so the browser sees a stable snapshot even while the poll
+  thread advances.</li>
+</ul>
+<p>Because every critical section is short (a few <code>dict</code> copies), the lock never
+meaningfully blocks a browser. The probe threads touch <code>self.probes</code> but each probe
+dict is mostly private to its own thread; the lock is taken only to bump the
+sequence number and append to the order.</p>
+<blockquote>
+<p>We deliberately keep the lock coarse and the sections small rather than using
+fine-grained locks or lock-free structures. At 2 Hz with a handful of readers,
+correctness and clarity beat micro-optimization.</p>
+</blockquote>
+<h2 id="data-flow-one-cycle">Data flow, one cycle</h2>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>/metrics (Prometheus text)
+   │  fetch()
+   ▼
+_parse_collapsed(text)      -&gt; {(name, canonical_labels): value}, TP-ranks collapsed (max)
+   │
+   ▼
+aggregate(series)           -&gt; (gauges {name: value}, buckets {hist: [(le,count)]})
+   │                            (label-split summed; rank-dup maxed)
+   ▼
+_make_point(now, prev)      -&gt; point {running, queue, kvUsed, kvAvail, ..., decodeRate,
+   │                             avgTTFT, avgITL, avgE2E, promptTokRate, ...}
+   │                            (window rates/averages from counter &amp; histogram deltas)
+   ▼
+_flag_point(point)          -&gt; point + {b1..b6}
+   ▼
+history.append(point)       (under lock)
+</pre></div>
+<p><code>snapshot()</code> then packages <code>now</code> (the latest point), <code>history</code> (last ~240 points ≈
+2 min), <code>bubbles</code> + <code>bubble_notes</code> (from <code>bubbles(now)</code>), <code>probes</code>, and the engine
+metadata. That single JSON is everything the browser needs.</p>
+<h2 id="the-http-handler">The HTTP handler</h2>
+<p><code>make_handler()</code> returns a <code>BaseHTTPRequestHandler</code> subclass that routes:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>GET /            -&gt; live.html
+GET /live.js     -&gt; live.js
+GET /style.css   -&gt; style.css
+GET /api/snapshot        -&gt; snapshot()
+GET /api/probes          -&gt; {probes: probe_summaries()}
+GET /api/probe/tail?id=P&lt;n&gt; -&gt; probe_tail(P&lt;n&gt;)   (404 if unknown)
+POST /api/probe          -&gt; start_probe(kind, burst)
+GET /api/replay         -&gt; replay state (replay mode only)
+POST /api/replay         -&gt; {&quot;action&quot;: &quot;toggle|play|pause&quot;} / {&quot;speed&quot;: n} /
+                            {&quot;frac&quot;: 0..1} / {&quot;ts&quot;: epoch}  (replay mode only)
+*                        -&gt; 404
+</pre></div>
+<p>Two helpers keep it terse:</p>
+<ul>
+<li><code>_json(obj)</code> — serialize, set <code>Content-Type</code>, <code>Content-Length</code>, and
+  <code>Access-Control-Allow-Origin: *</code> (so the page could be opened from a different
+  origin if you ever split it out).</li>
+<li><code>_file(path)</code> — read a file, pick a content type by extension, send with
+  <code>Cache-Control: no-store</code> (we want the dashboard to always reflect the current
+  server).</li>
+</ul>
+<p>The probe <code>POST</code> body is <code>{"kind": "fast|med|long", "burst": n}</code>; it returns
+<code>{"ids": [...], "error": ...}</code> and a <code>409</code> if the cap is hit.</p>
+<h2 id="recording-and-replay">Recording and replay</h2>
+<p>The monitor's data path is <code>raw /metrics text -&gt; parse -&gt; aggregate -&gt; point -&gt;
+flags</code>. That ordering is what makes recording <em>cheap and future-proof</em>: the
+thing worth keeping is the <strong>raw text</strong>, not our parse of it.</p>
+<p><strong>The trace format</strong> is JSONL with two kinds of lines:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">json</span></div><pre><div class="highlight"><pre><span></span><span class="c1">// line 1 — session header: when, where, what config</span>
+<span class="p">{</span><span class="w"> </span><span class="nt">"ts"</span><span class="p">:</span><span class="w"> </span><span class="mf">1780000000.123</span><span class="p">,</span><span class="w"> </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"session"</span><span class="p">,</span><span class="w"> </span><span class="nt">"engine"</span><span class="p">:</span><span class="w"> </span><span class="s2">"http://…"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"model_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"…"</span><span class="p">,</span><span class="w"> </span><span class="nt">"server_info"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"tp"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="nt">"kv_total"</span><span class="p">:</span><span class="w"> </span><span class="mi">400491</span><span class="p">,</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">}</span>
+<span class="c1">// then one per successful poll — raw dump, timestamps from time.time()</span>
+<span class="p">{</span><span class="w"> </span><span class="nt">"ts"</span><span class="p">:</span><span class="w"> </span><span class="mf">1780000000.623</span><span class="p">,</span><span class="w"> </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"metrics"</span><span class="p">,</span><span class="w"> </span><span class="nt">"text"</span><span class="p">:</span><span class="w"> </span><span class="s2">"# HELP sglang:…"</span><span class="w"> </span><span class="p">}</span>
+</pre></div>
+</pre></div>
+<p>Raw text, not parsed values, for two reasons: it is <strong>engine-agnostic</strong> (the
+same file re-parses cleanly through the <code>--metrics</code> mapping of Chapter 13), and
+it survives parser fixes (a trace recorded today replays correctly through
+tomorrow's <code>server.py</code>). The cost is size: SGLang's dump is verbose (~150 KB
+per poll), so a clean 2 Hz session is ~1 GB/hour — record sessions, not days.</p>
+<p><strong>The recording side</strong> is deliberately boring: <code>start()</code> opens the file in
+append mode, writes the header, and <code>_poll()</code> writes one line <em>after</em> a
+successful ingest. A failed poll writes nothing — a gap in the trace is an
+honest gap (the poll really didn't happen), and the replay clock simply skips
+it. Nothing else in the live path knows recording is on; the only visible side
+effect is the <code>record</code> field in the snapshot, which the UI turns into a
+<code>● REC</code> badge.</p>
+<p><strong>The replay side</strong> has three moving parts:</p>
+<ol>
+<li><strong><code>ReplaySource</code></strong> indexes the file without loading it: one
+   <code>(ts, byte_offset)</code> pair per record (streamed in a first pass), so seeking
+   is a <code>seek()</code> + one <code>json.loads</code>.</li>
+<li><strong><code>_replay_load()</code></strong> pre-ingests the <em>entire</em> trace into a points array
+   before serving starts — same <code>_parse_collapsed -&gt; aggregate -&gt; _make_point
+   -&gt; _flag_point</code> chain, with the previous counters/histograms threaded
+   through sequentially. This is the key guarantee: <strong>replay numbers are
+   computed by the same code over the same bytes</strong>, so a panel you can't
+   explain live, you can replay and scrub until you can. Pre-loading also makes
+   seeking O(1) — every frame already exists. Note the chain is passed the
+   <em>trace's</em> <code>server_info</code> (from the session header), so bubble thresholds like
+   the ② chunk gate come from the recorded engine's config, not the live
+   engine's — matters when both halves run at once.</li>
+<li><strong><code>_replay_pump()</code></strong> advances a cursor on the <em>recorded</em> clock. Playback is
+   anchored: <code>replay_time = (wall_now - wall_anchor) * speed + ts_anchor</code>,
+   re-anchored on every play/speed/seek so a speed change never jumps the
+   picture; the pump does a <code>bisect</code> over the timestamp index every 100 ms.</li>
+<li><strong><code>_detect_steps()</code></strong> (replay only) turns the finished points array into a
+   step-by-step account of the scheduling story — the <em>walkthrough</em> (Chapter
+   8). A two-pass state machine over the same gauges the live dashboard uses:
+   a <em>run</em> (maximal range with <code>running &gt; 0</code>) opens with an <em>arrival</em> or
+   <em>admission</em> beat, running/queue transitions inside it become
+   <em>admission/completion/retraction/queued</em> beats (the
+   <code>num_retracted_reqs</code> counter is what separates a completion from a
+   retraction), and the quiet stretches between beats become <em>decode</em>
+   fillers; stretches with running and queue both zero for ≥ 3 s become
+   <em>idle</em> steps. Each step is <code>{kind, start, end, stats}</code> — timestamps plus
+   plain aggregates over its window (n arrived, peak queue, average rate,
+   prompt-token jump, and the KV/cache evidence the narration cites:
+   occupancy at the step's end, free tokens, cache-hit rate, windowed ITL).
+   It never reads the trace's text, so a step is always a
+   restatement of numbers the panels already show; blips are dropped and a
+   busy trace caps at 60 steps, beats first. The same event rules — in a
+   single-step form over the last two ingested points — drive <code>live_step()</code>,
+   which reports what the live scheduler is doing <em>right now</em> for the live
+   half's narration card.</li>
+</ol>
+<p>The snapshot in replay mode is the same shape as live: <code>now</code> is the point at
+the cursor, <code>history</code> is the 2 min <em>before</em> the cursor, <code>bubbles</code> are recomputed
+from that point, and a <code>replay</code> object carries <code>playing / speed / pos_frac /
+ts</code> for the transport plus the <code>steps</code> list for the walkthrough. Symmetrically,
+the live snapshot carries <code>live_step</code> — the current situation from
+<code>live_step()</code> above. What changes
+in the UI (Chapter 12): the wall clock becomes the recorded clock, the probe
+layer is disabled, the probe buttons are replaced by the transport bar, and the
+walkthrough card gets the step-by-step, source-level narration — while on
+<code>/live</code> the same card narrates <code>live_step</code> at a high level, refreshed every
+poll.</p>
+<p><strong>One process, both modes.</strong> The two halves are independent state machines that
+can coexist: <code>--replay TRACE</code> no longer replaces the live half, it <em>adds</em> one
+(<code>--no-engine</code> is what disables the live half for a replay-only server). The
+routing that makes this visible:</p>
+<ul>
+<li><code>GET /live</code> — the live dashboard (probes, no transport, high-level card);</li>
+<li><code>GET /replay</code> — the same page, transport + deep walkthrough, no probes;</li>
+<li><code>GET /</code> — a tiny picker when both halves run; a 302 to the only half
+  otherwise (so a replay-only laptop server just works);</li>
+<li><code>GET /api/snapshot?mode=live|replay</code> — the <code>?mode</code> parameter selects the
+  half; omitted defaults to the only enabled one. The page learns its mode
+  from its own URL path (<code>/live</code> vs <code>/replay</code>) and polls accordingly;</li>
+<li>the probe endpoints (<code>/api/probe*</code>, <code>/api/probes</code>) serve the live half only,
+  <code>/api/replay</code> the replay half only; a disabled half answers with a JSON 404
+  and its page URL 302s to the enabled half.</li>
+</ul>
+<p>Each snapshot is stamped with the half's own identity: the live one carries the
+live engine URL and <code>server_info</code> (from <code>/get_server_info</code>), the replay one
+carries the <em>recorded</em> engine URL and config from the trace's session header —
+so a scrubbed sample trace shows <code>http://127.0.0.1:30000</code> on the <code>/replay</code>
+page even while the live half talks to a real engine on a private IP.</p>
+<h2 id="why-one-class-and-not-a-framework">Why one class and not a framework</h2>
+<p>There's no routing framework, no ORM, no DI container — on purpose. The "API" is
+four GET routes and one POST. A framework would add indirection for no benefit and
+would hide the data path we want to stay readable. The handler is ~90 lines and the
+class is ~600 (a little over 1000 with the record/replay machinery); the entire
+monitor still fits in your head, which is a feature, not a limitation.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="07-design-decisions.html"><span>PREV · chapter 07</span><strong>Design decisions</strong></a><a class="pager-card pager-next" href="09-metric-aggregation.html"><span>NEXT · chapter 09</span><strong>Metric aggregation</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

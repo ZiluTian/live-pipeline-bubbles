@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13 · Portability — Pipeline Bubbles</title>
+<meta name="description" content="Pointing it at another model/host, the logical-signal contract, the --metrics mapping, and graceful degradation.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="13">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch active" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#three-levels-of-different-engine">Three levels of &quot;different engine&quot;</a><a class="side-h2" href="#the-logical-signal-contract">The logical-signal contract</a><a class="side-h2" href="#the-porting-workflow-vllm-style-as-an-example">The porting workflow (vLLM-style, as an example)</a><a class="side-h2" href="#graceful-degradation">Graceful degradation</a><a class="side-h2" href="#operational-notes">Operational notes</a><a class="side-h2" href="#what-portable-deliberately-does-not-mean">What &quot;portable&quot; deliberately does not mean</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part III · Chapter 13 · 6 min read</div>
+  <h1>Portability</h1>
+  <p class="chapter-blurb">Pointing it at another model/host, the logical-signal contract, the <code>--metrics</code> mapping, and graceful degradation.</p>
+  <p class="dropcap">The monitor was built on a specific engine (SGLang, one model, one host), but
+the <em>contract</em> it depends on is engine-agnostic. This chapter is the porting
+guide: what changes, what stays, and what to do at each level.</p>
+<h2 id="three-levels-of-different-engine">Three levels of "different engine"</h2>
+<p><strong>Level 1 — different host or model, same SGLang.</strong>
+Nothing to edit. The engine URL is a flag/env, and the dashboard reads its own
+labels (model name, TP, slot cap, KV budget, chunk size, schedule policy) from
+the engine's <code>/get_server_info</code> at startup:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">bash</span></div><pre><div class="highlight"><pre><span></span>python<span class="w"> </span>server.py<span class="w"> </span>--engine<span class="w"> </span>http://YOUR-HOST:PORT
+python<span class="w"> </span>server.py<span class="w"> </span>--engine<span class="w"> </span>http://YOUR-HOST:PORT<span class="w"> </span>--model<span class="w"> </span>other-org/other-model
+<span class="c1"># or</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">SGLANG_BASE_URL</span><span class="o">=</span>http://YOUR-HOST:PORT<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>python<span class="w"> </span>server.py
+</pre></div>
+</pre></div>
+<p>The probe model defaults to <strong>auto-discovery</strong> via the OpenAI-compatible
+<code>/v1/models</code> (first entry), so a renamed or swapped model works with zero
+flags. There is no engine IP or model name anywhere in the code: the default
+engine is <code>http://127.0.0.1:30000</code> (a placeholder), and the default model is
+"whatever the engine says it is."</p>
+<p><strong>Level 2 — different engine software with Prometheus metrics.</strong>
+The dashboard consumes <strong>logical signals</strong>, not SGLang metric names. The
+mapping table (<code>LOGICAL</code> in <code>server.py</code>, shipped as <code>metrics.example.json</code>)
+has 23 entries; override any of them:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">bash</span></div><pre><div class="highlight"><pre><span></span>cp<span class="w"> </span>metrics.example.json<span class="w"> </span>metrics.myengine.json
+<span class="c1"># edit the values to your engine's names</span>
+python<span class="w"> </span>server.py<span class="w"> </span>--engine<span class="w"> </span>http://…<span class="w"> </span>--metrics<span class="w"> </span>metrics.myengine.json
+</pre></div>
+</pre></div>
+<p>Unknown logical names in the file are warned and ignored; names you don't
+list keep their SGLang default; signals your engine doesn't have simply come
+back <code>null</code> and render as <code>—</code> (see the degradation matrix below).</p>
+<p><strong>Level 3 — an engine with no <code>/metrics</code> at all.</strong>
+Out of scope by design. The minimum viable contract is:</p>
+<ol>
+<li>a Prometheus-style <code>/metrics</code> (the monitor's only read path), and</li>
+<li>an OpenAI-compatible <code>/v1/chat/completions</code> (for probes — optional, but
+   without it the per-request layer disappears).</li>
+</ol>
+<p>If your engine has neither, this monitor is the wrong tool; you'd be writing a
+new monitor, not a mapping.</p>
+<h2 id="the-logical-signal-contract">The logical-signal contract</h2>
+<p>Every signal the monitor uses, what it drives, and its SGLang default:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>logical</th>
+<th>kind</th>
+<th>drives</th>
+<th>SGLang default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>running</code></td>
+<td>gauge</td>
+<td>requests panel, ①⑤⑥, chips</td>
+<td><code>sglang:num_running_reqs</code></td>
+</tr>
+<tr>
+<td><code>queue</code></td>
+<td>gauge</td>
+<td>requests panel, ①, chips</td>
+<td><code>sglang:num_queue_reqs</code></td>
+</tr>
+<tr>
+<td><code>retracted</code></td>
+<td>gauge</td>
+<td>retraction ticks</td>
+<td><code>sglang:num_retracted_reqs</code></td>
+</tr>
+<tr>
+<td><code>kvUsed</code></td>
+<td>gauge</td>
+<td>KV panel (active), occupancy chip</td>
+<td><code>sglang:kv_used_tokens</code></td>
+</tr>
+<tr>
+<td><code>kvAvail</code></td>
+<td>gauge</td>
+<td>KV gate ②, free-token display</td>
+<td><code>sglang:kv_available_tokens</code></td>
+</tr>
+<tr>
+<td><code>kvEvict</code></td>
+<td>gauge</td>
+<td>KV panel (cached)</td>
+<td><code>sglang:kv_evictable_tokens</code></td>
+</tr>
+<tr>
+<td><code>kvTotal</code></td>
+<td>gauge</td>
+<td>KV panel budget line</td>
+<td><code>sglang:max_total_num_tokens</code></td>
+</tr>
+<tr>
+<td><code>usage</code></td>
+<td>gauge</td>
+<td>(informational only)</td>
+<td><code>sglang:token_usage</code></td>
+</tr>
+<tr>
+<td><code>hitRate</code></td>
+<td>gauge</td>
+<td>cache-hit chip</td>
+<td><code>sglang:cache_hit_rate</code></td>
+</tr>
+<tr>
+<td><code>genThroughput</code></td>
+<td>gauge</td>
+<td>throughput cross-check (dashed)</td>
+<td><code>sglang:gen_throughput</code></td>
+</tr>
+<tr>
+<td><code>decodeSeqLens</code></td>
+<td>gauge</td>
+<td>(reserved for batch-shape views)</td>
+<td><code>sglang:decode_sum_seq_lens</code></td>
+</tr>
+<tr>
+<td><code>promptTok</code></td>
+<td>counter</td>
+<td>④ spikes, prompt Δ chip</td>
+<td><code>sglang:prompt_tokens_total</code></td>
+</tr>
+<tr>
+<td><code>genTok</code></td>
+<td>counter</td>
+<td>(completions bookkeeping)</td>
+<td><code>sglang:generation_tokens_total</code></td>
+</tr>
+<tr>
+<td><code>cachedTok</code></td>
+<td>counter</td>
+<td>(cache counters)</td>
+<td><code>sglang:cached_tokens_total</code></td>
+</tr>
+<tr>
+<td><code>evictTok</code></td>
+<td>counter</td>
+<td>(cache counters)</td>
+<td><code>sglang:evicted_tokens_total</code></td>
+</tr>
+<tr>
+<td><code>idleSec</code></td>
+<td>counter</td>
+<td>idle fraction</td>
+<td><code>sglang:scheduler_idle_seconds_total</code></td>
+</tr>
+<tr>
+<td><code>e2eC</code> / <code>e2eS</code></td>
+<td>hist</td>
+<td>E2E window average</td>
+<td><code>sglang:e2e_request_latency_seconds_{count,sum}</code></td>
+</tr>
+<tr>
+<td><code>ttftC</code> / <code>ttftS</code></td>
+<td>hist</td>
+<td>TTFT window average</td>
+<td><code>sglang:time_to_first_token_seconds_{count,sum}</code></td>
+</tr>
+<tr>
+<td><code>itlC</code> / <code>itlS</code></td>
+<td>hist</td>
+<td><strong>decode tok/s</strong> (the heartbeat), ITL average</td>
+<td><code>sglang:inter_token_latency_seconds_{count,sum}</code></td>
+</tr>
+<tr>
+<td><code>queueC</code> / <code>queueS</code></td>
+<td>hist</td>
+<td>queue-time average</td>
+<td><code>sglang:queue_time_seconds_{count,sum}</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>Two semantic requirements matter more than the names:</p>
+<ul>
+<li><strong><code>itlC</code> must tick per generated token</strong> (across all requests). That's what
+  makes <code>rate(itlC)</code> a decode rate. If your engine only samples ITL on some
+  requests, decode tok/s will undercount — and you'll <em>see</em> it (the dashed
+  <code>genThroughput</code> cross-check diverges).</li>
+<li><strong>the KV gauges must partition the pool</strong> (<code>used + evict + avail == total</code>).
+  If your engine reports occupancy as a single fraction, you can map
+  <code>kvTotal</code> to 1.0 and <code>kvUsed</code> to the fraction, but then ②'s <code>free &lt; chunk</code>
+  test loses its token semantics — the gate becomes <code>1 − used &lt; chunk/total</code>
+  at best. Map tokens if your engine has them; that's why the contract prefers
+  token counts.</li>
+</ul>
+<h2 id="the-porting-workflow-vllm-style-as-an-example">The porting workflow (vLLM-style, as an example)</h2>
+<ol>
+<li><strong>Open the target's <code>/metrics</code> once.</strong> Grep for: running/waiting request
+   gauges, KV or block-usage gauges, token counters, latency histograms.</li>
+<li><strong>Write the mapping</strong> into a copy of <code>metrics.example.json</code> — only the keys
+   your engine actually has. For a vLLM-ish engine that might look like:</li>
+</ol>
+<p><code>json
+   {
+     "running": "vllm:num_requests_running",
+     "queue":   "vllm:num_requests_waiting",
+     "itlC":    "vllm:inter_token_latency_seconds_count",
+     "itlS":    "vllm:inter_token_latency_seconds_sum",
+     "ttftC":   "vllm:time_to_first_token_seconds_count",
+     "ttftS":   "vllm:time_to_first_token_seconds_sum",
+     "e2eC":    "vllm:e2e_request_latency_seconds_count",
+     "e2eS":    "vllm:e2e_request_latency_seconds_sum"
+   }</code></p>
+<p><em>(Verify each name against your build's actual dump — metric names have
+   moved between releases; the file is a shape example, not a guarantee.)</em></p>
+<ol start="3">
+<li><strong>Run it</strong> and check the four invariants from Chapter 9 by eye: nothing
+   negative, the KV partition adds up (where applicable), <code>running ≤ slots</code>,
+   idle ⇒ zero rates.</li>
+<li><strong>Retune the bubble thresholds</strong> (③'s 250 tok/s, ⑥'s 150 tok/s, ④'s 2000
+   tok/window) against <em>this</em> engine's observed rates: fire <code>burst ×4</code>, read
+   <code>decodeRate</code> with the batch full, set the thresholds between "full batch"
+   and "single stream" (Chapter 10, thresholds table).</li>
+</ol>
+<h2 id="graceful-degradation">Graceful degradation</h2>
+<p>What happens when something is missing — and why none of it crashes:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>missing</th>
+<th>consequence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/get_server_info</code></td>
+<td>startup prints a note; <code>server_info = {}</code>; slot cap and chunk fall back to defaults (4 slots, 4096 chunk); the config line shows <code>—</code></td>
+</tr>
+<tr>
+<td><code>/v1/models</code></td>
+<td>note; probes use model id <code>"default"</code> — works if the engine serves a single model, fails visibly in the probe table otherwise</td>
+</tr>
+<tr>
+<td>one logical signal</td>
+<td><code>null</code> → <code>—</code> in the chip/panel; no crash, no fake number</td>
+</tr>
+<tr>
+<td>a histogram pair with no events in a window</td>
+<td>window average <code>null</code> → <code>—</code></td>
+</tr>
+<tr>
+<td>counter reset (engine restart)</td>
+<td>that window's rates <code>null</code> → <code>—</code>; next window is normal</td>
+</tr>
+<tr>
+<td>all of <code>/metrics</code></td>
+<td>poll loop logs, <code>poll.ok = false</code>, live dot goes red, history freezes — the page tells you the feed died</td>
+</tr>
+</tbody>
+</table></div>
+<p>The design rule: <strong>missing data renders as <code>—</code>, never as 0 and never as a
+crash.</strong> A zero in a panel means "measured zero"; a dash means "unknown."
+Those are different facts, and a dashboard that conflates them is quietly
+wrong.</p>
+<h2 id="operational-notes">Operational notes</h2>
+<ul>
+<li><strong>Bind address defaults to <code>127.0.0.1</code></strong> — the dashboard is for you, on the
+  machine next to the engine. <code>--host 0.0.0.0</code> exposes it on a LAN; the probe
+  API is the only state-changing endpoint, and it's capped (Chapter 11), but
+  treat a LAN-exposed monitor as reachable, not private.</li>
+<li><strong>Poll interval</strong> (<code>--poll</code>) trades latency against engine load. 0.5 s is
+  the default because one small GET every 0.5 s is negligible and 2 Hz is
+  faster than the eye can follow; 1 s is fine for a quiet engine.</li>
+<li><strong>State is in memory only</strong> — history (~20 min) and probes vanish on
+  restart. That's a feature: the monitor has nothing to persist, and nothing
+  to lose.</li>
+<li><strong>Read-only, except probes.</strong> The monitor never calls engine admin
+  endpoints. The only traffic it adds is the bounded probe traffic you fire
+  yourself, and the <code>/metrics</code> GETs.</li>
+</ul>
+<h2 id="what-portable-deliberately-does-not-mean">What "portable" deliberately does not mean</h2>
+<p>It does not mean <em>any</em> engine with <em>any</em> telemetry. The contract is:
+Prometheus-style text metrics with the semantic shapes above, plus (optionally)
+an OpenAI-compatible chat endpoint. An engine that only exposes GPU utilization
+and nothing request-shaped cannot support the request-level story — no mapping
+file fixes that, because the data isn't there. The monitor is portable across
+engines <em>within</em> that contract, and it will tell you, per signal, when it's
+running outside it.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="12-the-dashboard.html"><span>PREV · chapter 12</span><strong>The dashboard</strong></a><a class="pager-card pager-next" href="14-pitfalls-and-lessons.html"><span>NEXT · chapter 14</span><strong>Pitfalls & lessons</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

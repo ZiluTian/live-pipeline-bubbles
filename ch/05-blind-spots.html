@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>05 · What the scheduler can't see — Pipeline Bubbles</title>
+<meta name="description" content="The per-request gap, agent-loop tool waits, the boundary of TTFT/ITL/E2E, and why &quot;idle&quot; means two different things on shared engines.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="05">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch active" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#the-per-request-gap">The per-request gap</a><a class="side-h2" href="#the-agent-loops-blind-spot">The agent loop&#x27;s blind spot</a><a class="side-h2" href="#the-latency-boundary-what-ttft-itl-e2e-do-and-dont-cover">The latency boundary: what TTFT / ITL / E2E do and don&#x27;t cover</a><a class="side-h2" href="#what-the-radix-cache-does-and-doesnt-cover-here">What the radix cache does (and doesn&#x27;t) cover here</a><a class="side-h2" href="#the-epistemology-stated-once">The epistemology, stated once</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part I · Chapter 05 · 5 min read</div>
+  <h1>What the scheduler can't see</h1>
+  <p class="chapter-blurb">The per-request gap, agent-loop tool waits, the boundary of TTFT/ITL/E2E, and why "idle" means two different things on shared engines.</p>
+  <p class="dropcap">Everything so far has been <em>inside</em> the engine: passes, pools, queues,
+gates. This chapter is the boundary of that view — the class of waiting that
+the scheduler cannot observe at all, and what that boundary means for every
+number a monitor (this one included) can honestly report.</p>
+<h2 id="the-per-request-gap">The per-request gap</h2>
+<p>The first thing to establish, because it defines a whole feature of Part II:
+<strong>the engine exposes no per-request state over HTTP.</strong> We checked —
+<code>/get_load</code>, <code>/v1/get_load</code>, <code>/load</code>: all 404. The metrics endpoint serves
+engine-level aggregates; there is no endpoint answering "what is request
+number 42 doing right now, and when did it start?" You cannot <em>read</em> the
+per-request layer of this scheduler from outside. You can only read
+aggregates (<code>num_running_reqs</code>, <code>kv_available_tokens</code>, …), and you can
+<em>inject</em> known requests and time them yourself — which is exactly the probe
+layer (Chapter 11), and it is labeled synthetic for that reason.</p>
+<p>That is a design choice in the engine, not an oversight to grumble about:
+per-request state is precisely the thing that changes at token frequency, and
+serving it over HTTP for hundreds of in-flight requests would be a tax on
+the scheduler. The engine chose aggregates.</p>
+<h2 id="the-agent-loops-blind-spot">The agent loop's blind spot</h2>
+<p>There is a second, subtler blind spot, and it matters because this engine
+serves an agent: <strong>the gap between a client's requests is invisible to it.</strong></p>
+<p>Each model turn is its own request:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>turn k:    [request k]   prefill + decode → response ends with a tool call
+           ─────────────── the engine is DONE with request k; its metrics are closed
+           (the harness runs the tool: 0.2 s … 60 s)     ← the engine sees: nothing
+turn k+1:  [request k+1] prefill (conversation + tool result) + decode
+</pre></div>
+<p>While the tool runs, <strong>no request is in flight for this conversation</strong>: the
+running slot was released at stream end, and the scheduler has no object to
+label "waiting for a tool call." It cannot queue what it cannot see. Two
+regimes follow, and the dashboard tells you which one you're in:</p>
+<p><strong>Single-client engine (this engine, during an agent session).</strong> If nothing
+else is running, the engine is simply idle: <code>running = 0</code>, <code>queue = 0</code>,
+bubble ⑤, and <code>scheduler_idle_seconds_total</code> ticks. On a single-client
+agentic workload, essentially <em>all</em> inter-request time — tool execution, user
+thinking, anything client-side — lands in ⑤, unattributed. That is not a
+defect of the monitor; it is structural: a server cannot observe what the
+client does between requests. The ⑤ dips during an agent session are, second
+for second, the tool calls between turns.</p>
+<p><strong>Shared engine.</strong> Other traffic keeps <code>running &gt; 0</code> through your gaps, the
+idle counter does not advance, and ⑤ stays off — your tool waits are then
+<em>invisible</em>, and the only trace is the idle counter's <strong>silence</strong> during a
+known client gap: a 7-second tool call with Δ idle-seconds ≈ 0 is proof the
+engine was busy with someone else's requests. A monitor can show both regimes;
+it cannot label the gap itself.</p>
+<h2 id="the-latency-boundary-what-ttft-itl-e2e-do-and-dont-cover">The latency boundary: what TTFT / ITL / E2E do and don't cover</h2>
+<p>The engine's latency histograms close when the request's stream ends:</p>
+<ul>
+<li><strong>TTFT</strong> — request lands → first output token;</li>
+<li><strong>ITL</strong> — between output tokens, <em>within</em> the request;</li>
+<li><strong>E2E</strong> — request lands → stream ends.</li>
+</ul>
+<p>"Model finished, waiting for the tool result" is in <strong>none</strong> of them.
+Agentic round-trip time is a client-side quantity; a dashboard that showed
+it would be measuring the <em>harness</em>, not the engine. So the monitor draws its
+boundary exactly at the request: latency panels cover request-internal time
+only, and inter-request time shows up as ⑤ (single-client) or not at all
+(shared). The Latency panel's hint says so in plain words, and the
+walkthrough's idle narration repeats it, because it is the boundary people
+cross most often.</p>
+<p><strong>If you want the gap measured</strong>, measure it where it happens: a client-side
+wrapper that stamps <em>stream ended</em> and <em>next request submitted</em> yields an
+inter-request-gap series — the only honest source of "time waiting on tool
+k." An engine-side monitor could <em>display</em> such gaps if the client sent them
+(an annotation endpoint), but it cannot produce them.</p>
+<h2 id="what-the-radix-cache-does-and-doesnt-cover-here">What the radix cache does (and doesn't) cover here</h2>
+<p>It is worth stating the cache's role in the blind spot precisely, because it
+is easy to over- or under-claim:</p>
+<ul>
+<li><strong>It makes the loop affordable, not visible.</strong> Turn k+1's prefill is
+  cheap because the conversation prefix is still in the tree (Chapter 3) —
+  <code>cached_tokens_total</code> and <code>cache_hit_rate</code> show the reuse. But the cache
+  tells you nothing about <em>why</em> the next request took 40 seconds to arrive.</li>
+<li><strong>It has a horizon.</strong> If the gap outruns the LRU horizon, the prefix is
+  evicted and turn k+1 re-prefills from scratch — visible as a hit-rate drop
+  and a ④ spike. The cache's erosion rate is a function of how much other
+  traffic walks through the tree, which the monitor shows but does not
+  explain.</li>
+</ul>
+<h2 id="the-epistemology-stated-once">The epistemology, stated once</h2>
+<p>Part I has used two kinds of claims, and the distinction will matter
+throughout Parts II and III:</p>
+<ul>
+<li><strong>Measured</strong> — read straight from the engine's gauges/counters (the pool
+  partition, the queue depth, the retraction tick).</li>
+<li><strong>Inferred or synthetic</strong> — derived (bubble ③, "no prefill for ~10 s") or
+  injected (the probe requests, Chapter 11).</li>
+</ul>
+<p>The monitor's UI labels both — ③'s chip says "(inferred)", the probe table
+says "synthetic requests sent by this server" — and the case for keeping the
+line hard is Chapter 7. The same discipline applies to this book: where a
+chapter says "the source does X," it is a citation; where it says "we
+measured Y," it is a number from <code>/metrics</code>; where it says "we infer Z," the
+rule that produces it is on the page.</p>
+<p>Next chapter is the window through which all of this is observed: the
+engine's own telemetry, and what each metric — and each of its traps —
+actually tells you about the machinery above.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="04-chunked-prefill-retraction.html"><span>PREV · chapter 04</span><strong>Chunked prefill & retraction</strong></a><a class="pager-card pager-next" href="06-reading-the-scheduler.html"><span>NEXT · chapter 06</span><strong>Reading the scheduler</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

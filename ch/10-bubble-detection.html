@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10 · Bubble detection — Pipeline Bubbles</title>
+<meta name="description" content="The ①–⑥ rules, the thresholds, and why ③ is inferred.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="10">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch active" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#two-layers-per-point-flags-then-a-view">Two layers: per-point flags, then a view</a><a class="side-h2" href="#the-six-rules">The six rules</a><a class="side-h2" href="#where-the-thresholds-come-from">Where the thresholds come from</a><a class="side-h2" href="#what-each-bubbles-note-says">What each bubble&#x27;s note says</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part II · Chapter 10 · 7 min read</div>
+  <h1>Bubble detection</h1>
+  <p class="chapter-blurb">The ①–⑥ rules, the thresholds, and why ③ is inferred.</p>
+  <p class="dropcap">Bubbles are the point of the monitor (Chapter 2 names them as statements
+about pass composition). This chapter pins down the
+exact rules, where the thresholds come from, and why one of the six is
+deliberately an inference.</p>
+<h2 id="two-layers-per-point-flags-then-a-view">Two layers: per-point flags, then a view</h2>
+<p>Flags are stamped onto <strong>each history point at insertion time</strong>, inside the
+poll thread's critical section:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">point</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_make_point</span><span class="p">(</span><span class="n">now</span><span class="p">,</span> <span class="n">prev_c</span><span class="p">,</span> <span class="n">prev_h</span><span class="p">)</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">_flag_point</span><span class="p">(</span><span class="n">point</span><span class="p">)</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">history</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">point</span><span class="p">)</span>
+</pre></div>
+</pre></div>
+<p>Why not compute them on demand in <code>snapshot()</code>? Because bubble ③ needs a
+<strong>lookback over the previous ~10 seconds</strong> of history. Stamping the flag
+together with the data that produced it keeps the rule deterministic and
+keeps the read path (the browser) to a single-point lookup.</p>
+<p><code>bubbles(point)</code> then packages the latest point's flags with human-readable
+notes for the UI:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">out</span><span class="p">,</span> <span class="n">notes</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s1">'b1'</span><span class="p">:</span> <span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="nb">int</span><span class="p">(</span><span class="n">queue</span><span class="p">)</span><span class="si">}</span><span class="s1"> request(s) queued'</span> <span class="o">+</span> <span class="o">...</span> <span class="p">)</span> <span class="k">if</span> <span class="n">out</span><span class="p">[</span><span class="s1">'b1'</span><span class="p">]</span> <span class="k">else</span> <span class="s1">'queue clear'</span><span class="p">,</span>
+    <span class="s1">'b2'</span><span class="p">:</span> <span class="p">(</span><span class="s1">'only </span><span class="si">{:,}</span><span class="s1"> free tokens &lt; </span><span class="si">{:,}</span><span class="s1">-token chunk'</span><span class="o">.</span><span class="n">format</span><span class="p">(</span><span class="o">...</span><span class="p">)</span> <span class="k">if</span> <span class="o">...</span> <span class="k">else</span> <span class="s1">'gate open'</span><span class="p">),</span>
+    <span class="o">...</span>
+<span class="p">}</span>
+</pre></div>
+</pre></div>
+<p>The notes are what the dashboard shows under each ①–⑥ cell — the <em>measured</em>
+reason, not a static label.</p>
+<h2 id="the-six-rules">The six rules</h2>
+<p>From <code>_flag_point()</code>:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">chunk</span>   <span class="o">=</span> <span class="n">info</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'chunk_prefill'</span><span class="p">)</span> <span class="ow">or</span> <span class="mi">4096</span>
+<span class="n">running</span> <span class="o">=</span> <span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'running'</span><span class="p">)</span> <span class="ow">or</span> <span class="mi">0</span>
+<span class="n">queue</span>   <span class="o">=</span> <span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'queue'</span><span class="p">)</span> <span class="ow">or</span> <span class="mi">0</span>
+<span class="n">kv_avail</span> <span class="o">=</span> <span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'kvAvail'</span><span class="p">)</span>
+<span class="n">prompt_rate</span> <span class="o">=</span> <span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'promptTokRate'</span><span class="p">)</span>
+<span class="n">decode_rate</span> <span class="o">=</span> <span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'decodeRate'</span><span class="p">)</span>
+
+<span class="n">point</span><span class="p">[</span><span class="s1">'b1'</span><span class="p">]</span> <span class="o">=</span> <span class="n">queue</span> <span class="o">&gt;</span> <span class="mi">0</span>
+<span class="n">point</span><span class="p">[</span><span class="s1">'b2'</span><span class="p">]</span> <span class="o">=</span> <span class="n">kv_avail</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">kv_avail</span> <span class="o">&lt;</span> <span class="n">chunk</span>
+<span class="n">point</span><span class="p">[</span><span class="s1">'b4'</span><span class="p">]</span> <span class="o">=</span> <span class="n">prompt_rate</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">prompt_rate</span> <span class="o">&gt;=</span> <span class="mi">2000</span>
+<span class="n">point</span><span class="p">[</span><span class="s1">'b5'</span><span class="p">]</span> <span class="o">=</span> <span class="n">running</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">queue</span> <span class="o">==</span> <span class="mi">0</span>
+<span class="n">point</span><span class="p">[</span><span class="s1">'b6'</span><span class="p">]</span> <span class="o">=</span> <span class="n">running</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="p">(</span><span class="n">decode_rate</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">decode_rate</span> <span class="o">&lt;</span> <span class="mi">150</span><span class="p">)</span>
+</pre></div>
+</pre></div>
+<p>and the inferred one:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">point</span><span class="p">[</span><span class="s1">'b3'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
+<span class="k">if</span> <span class="n">running</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+    <span class="n">recent</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">history</span><span class="p">)[</span><span class="o">-</span><span class="mi">21</span><span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>   <span class="c1"># ~10 s before `point`, excluding it</span>
+    <span class="n">dr</span> <span class="o">=</span> <span class="p">[</span><span class="n">p</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'decodeRate'</span><span class="p">)</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">recent</span> <span class="k">if</span> <span class="n">p</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'decodeRate'</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">]</span>
+    <span class="n">pr</span> <span class="o">=</span> <span class="p">[</span><span class="n">p</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'promptTokRate'</span><span class="p">)</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">recent</span> <span class="k">if</span> <span class="n">p</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'promptTokRate'</span><span class="p">)]</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">dr</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="mi">10</span> <span class="ow">and</span> <span class="nb">sum</span><span class="p">(</span><span class="n">dr</span><span class="p">)</span> <span class="o">/</span> <span class="nb">len</span><span class="p">(</span><span class="n">dr</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">250</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">pr</span><span class="p">:</span>
+        <span class="n">point</span><span class="p">[</span><span class="s1">'b3'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
+</pre></div>
+</pre></div>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>#</th>
+<th>rule</th>
+<th>reading</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>①</td>
+<td><code>queue &gt; 0</code></td>
+<td>the scheduler's own queue gauge is non-empty — requests are waiting for a running slot. Directly measured.</td>
+</tr>
+<tr>
+<td>②</td>
+<td><code>kvAvail &lt; chunk</code></td>
+<td>free KV tokens below one chunked-prefill chunk — the admission gate for new prefill is closed. Directly measured.</td>
+</tr>
+<tr>
+<td>③</td>
+<td>decode-dominant ~10 s <strong>and</strong> zero prompt tokens</td>
+<td>no prefill work observed while decode is moving — prefill is being starved. <strong>Inferred</strong> (see below).</td>
+</tr>
+<tr>
+<td>④</td>
+<td><code>promptTokRate ≥ 2000</code></td>
+<td>a window containing a large prompt-token delta — a big prefill is (or just was) in flight. Measured; the spike <em>is</em> the event.</td>
+</tr>
+<tr>
+<td>⑤</td>
+<td><code>running == 0 and queue == 0</code></td>
+<td>nothing to do. Measured; a neutral state, not a fault.</td>
+</tr>
+<tr>
+<td>⑥</td>
+<td><code>running &gt; 0</code> and <code>decodeRate &lt; 150</code></td>
+<td>a decode batch exists but is small — under-filled GPU. Measured.</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="why-②-is-kvavail-lt-chunk-and-nothing-else">Why ② is <code>kvAvail &lt; chunk</code> and nothing else</h3>
+<p>Early versions of the gate had an OR-clause on the <code>token_usage</code> gauge
+(<code>usage &gt;= 0.98 or kvAvail &lt; chunk</code>). It was removed, because <code>token_usage</code>
+only counts <em>active</em> tokens — with a fat radix cache the pool can be 97%
+occupied while <code>token_usage</code> reads 0.40, and the OR clause made the gate flicker
+on the wrong axis (Chapter 14, pitfall 5). The gate has exactly one
+definition: <em>can the next prefill chunk fit?</em> That's <code>free ≥ chunk</code>, measured.</p>
+<h3 id="why-③-is-inferred-and-exactly-how">Why ③ is inferred, and exactly how</h3>
+<p>The engine does not expose a per-pass token budget, so "this pass contained no
+prefill" is not observable. The closest observable statement is:</p>
+<blockquote>
+<p>for the last ~10 seconds, decode has been moving at full strength while the
+prompt-token counter has not moved at all.</p>
+</blockquote>
+<p>The rule encodes that with three guards:</p>
+<ul>
+<li><strong>window</strong>: <code>history[-21:-1]</code> — the 21 points before the current one,
+  excluding it. At the default 2 Hz that's ~10 s; short enough to be
+  actionable, long enough to not be a hiccup.</li>
+<li><strong><code>len(dr) &gt;= 10</code></strong>: at least 10 valid <code>decodeRate</code> samples in the window.
+  Early in startup (or after a poll gap) the window is full of nulls; the rule
+  refuses to fire on thin data.</li>
+<li><strong>mean <code>decodeRate</code> &gt; 250 tok/s</strong>: decode is <em>dominant</em>, not just present.
+  On the reference engine a full 4-slot decode batch runs 300–600 tok/s, while
+  a single stream manages ~50–60; 250 sits cleanly between "real batch" and
+  "light decode" (which is ⑥'s territory).</li>
+<li><strong><code>not pr</code></strong>: <em>zero</em> prompt-token deltas in the window. Any prefill
+  completion in the last 10 s kills the flag — which is the point: a starved
+  prefill is one with <em>no</em> work getting in, not one with little.</li>
+</ul>
+<p>The flag is stamped <code>b3</code> on the point and the UI labels it "(inferred)"
+permanently. That label is not decoration; it's the honesty contract of
+Chapter 7.</p>
+<p><strong>Why ③ and ④ can be lit at the same time.</strong> Because ③'s window <em>excludes</em>
+the current point, the two flags answer different questions: ③ is a
+statement about the <em>preceding</em> ~10 s ("no prefill work has been observed up
+to now"), ④ about <em>this</em> window ("a big prompt delta landed here"). The
+completion-batched counter makes the co-lit moment the <em>expected</em> one: a big
+delta can only land at completion time, and at that moment the preceding ten
+seconds were, by construction, quiet on the prompt counter. The typical
+pattern is ③ burning for ~10 s, then one window with <strong>both</strong> ③ and ④ lit at
+the completion, then ③ off for a while (the spike now sits inside its
+lookback) and ④ off (it was a delta, not a level). At most one 0.5 s window
+is "both" — consecutive, not simultaneous — and the co-lit frame is exactly
+the evidence the inference was waiting for. The same counter semantics also
+mean ③ can be lit while a long prefill is still <em>in progress</em> (an unfinished
+chunked prefill ticks no counter until it completes), which is why ③ stays
+"inferred" and the measured ④ is its complement.</p>
+<h2 id="where-the-thresholds-come-from">Where the thresholds come from</h2>
+<p>Honest answer: <strong>measured on the reference engine, not derived from theory.</strong></p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>threshold</th>
+<th>value</th>
+<th>how it was set</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>② chunk</td>
+<td><code>chunk_prefill</code> from <code>/get_server_info</code> (4096 on the reference engine)</td>
+<td>the engine's own config; fallback 4096</td>
+</tr>
+<tr>
+<td>③ window</td>
+<td>21 points (~10 s)</td>
+<td>long enough to be a state, short enough to be a state <em>change</em></td>
+</tr>
+<tr>
+<td>③ decode strength</td>
+<td>250 tok/s</td>
+<td>between single-stream (~60) and full-batch (300+) decode on the reference engine</td>
+</tr>
+<tr>
+<td>④ prompt spike</td>
+<td>2000 tok/window</td>
+<td>a completion-batched counter; ~2k tokens is "big" next to a 32–700-token probe prompt</td>
+</tr>
+<tr>
+<td>⑥ light decode</td>
+<td>150 tok/s</td>
+<td>below a full batch, above a single stream</td>
+</tr>
+</tbody>
+</table></div>
+<p>The important property is that <strong>they scale with the engine's behavior, not
+its identity</strong>: point the monitor at an 8-slot engine with a different
+per-stream speed and the right move is to retune ③/⑥ against that engine's
+observed batch rates (fire a <code>burst</code>, watch <code>decodeRate</code> with 4 and with 8
+running, and set the thresholds between). The flags are heuristics; the
+<em>inputs</em> to the heuristics are measured. That's the difference between a
+monitor that tells you something and one that asserts something.</p>
+<h2 id="what-each-bubbles-note-says">What each bubble's note says</h2>
+<p>The notes (abridged) tie the flag back to its measured evidence:</p>
+<ul>
+<li>①: <code>N request(s) queued for M slots</code> — queue gauge vs running-slot cap.</li>
+<li>②: <code>only N free tokens &lt; 4,096-token chunk</code> — the free-token count vs the
+  chunk size, the exact gate condition.</li>
+<li>③: <code>decode dominant ~10 s, no prefill tokens (inferred)</code> — the inference,
+  labeled.</li>
+<li>④: <code>big prefill observed: ~N prompt tok this window</code> — the delta that fired.</li>
+<li>⑤: <code>engine idle</code>.</li>
+<li>⑥: <code>light decode: N req, R tok/s</code> — the running count and the rate.</li>
+</ul>
+<p>A good dashboard rule, worth generalizing: <strong>a flag without its evidence
+shown is an assertion; a flag with its evidence is a measurement.</strong> The strip
+shows both, which is why the strip is worth looking at even when everything is
+green.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="09-metric-aggregation.html"><span>PREV · chapter 09</span><strong>Metric aggregation</strong></a><a class="pager-card pager-next" href="11-probe-layer.html"><span>NEXT · chapter 11</span><strong>The probe layer</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

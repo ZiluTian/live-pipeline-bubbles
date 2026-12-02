@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02 · Continuous batching &amp; the pass — Pipeline Bubbles</title>
+<meta name="description" content="Iteration-level scheduling, the scheduler&#x27;s loop, &quot;prefill first&quot;, the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="02">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch active" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#static-batching-and-why-it-died">Static batching, and why it died</a><a class="side-h2" href="#the-schedulers-loop">The scheduler&#x27;s loop</a><a class="side-h2" href="#the-one-rule-to-memorize-prefill-first">The one rule to memorize: prefill first</a><a class="side-h2" href="#the-slot-cap">The slot cap</a><a class="side-h2" href="#order-who-gets-in-first">Order: who gets in first</a><a class="side-h2" href="#a-pass-by-pass-trace-on-the-reference-engine">A pass-by-pass trace on the reference engine</a><a class="side-h2" href="#the-six-bubbles-as-statements-about-pass-composition">The six bubbles as statements about pass composition</a><a class="side-h2" href="#why-2-gpus-can-serve-4-concurrent-requests">Why 2 GPUs can serve 4 concurrent requests</a><a class="side-h2" href="#where-this-leaves-us">Where this leaves us</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part I · Chapter 02 · 12 min read</div>
+  <h1>Continuous batching &amp; the pass</h1>
+  <p class="chapter-blurb">Iteration-level scheduling, the scheduler's loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.</p>
+  <p class="dropcap">Chapter 1 established the tension: bursts of compute-bound prefill, a drip of
+bandwidth-bound decode, one GPU. This chapter is how the engine resolves it —
+and it resolves it at a granularity that surprises first-time readers: the
+<strong>forward pass</strong> (one iteration of the model), not the request.</p>
+<h2 id="static-batching-and-why-it-died">Static batching, and why it died</h2>
+<p>The naive design: collect a group of requests, run them all the way to
+completion, then start the next group. Two problems:</p>
+<ul>
+<li><strong>Straggler waste.</strong> A group's runtime is set by its longest request; the
+  others finished long ago, but their slots sat empty until the group ended.</li>
+<li><strong>Latecomer wait.</strong> A request arriving mid-group waits for the <em>entire</em>
+  group to finish, even when slots look free.</li>
+</ul>
+<p><strong>Continuous batching</strong> (a.k.a. in-flight batching) fixes both by scheduling
+at the iteration level: every pass, the scheduler assembles a fresh batch out
+of whichever requests need work. A request that finishes frees its slot in
+that pass; a new request can join in the <em>next</em> pass. No pass is reserved for
+one request, and no request waits for a group. Every modern engine — SGLang,
+vLLM and the rest — works this way.</p>
+<h2 id="the-schedulers-loop">The scheduler's loop</h2>
+<p>The entire policy lives in one loop, <code>Scheduler.event_loop_normal</code>
+(<code>scheduler.py</code> in SGLang v0.5.21):</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
+    <span class="bp">self</span><span class="o">.</span><span class="n">ingest_requests</span><span class="p">()</span>              <span class="c1"># 1. new work arrives (tokenized)</span>
+    <span class="n">plan</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_next_batch_to_run</span><span class="p">(</span>  <span class="c1"># 2. decide what THIS pass runs</span>
+        <span class="n">running_batch</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">running_batch</span><span class="p">,</span>
+        <span class="n">last_batch</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">last_batch</span><span class="p">)</span>
+    <span class="n">batch</span> <span class="o">=</span> <span class="n">plan</span><span class="o">.</span><span class="n">batch_to_run</span>
+    <span class="k">if</span> <span class="n">batch</span><span class="p">:</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">run_batch</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span>  <span class="c1"># 3. one forward pass on the GPU</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">process_batch_result</span><span class="p">(</span><span class="n">batch</span><span class="p">,</span> <span class="n">result</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">on_idle</span><span class="p">()</span>                  <span class="c1"># 4. nothing to run: bubble ⑤</span>
+    <span class="bp">self</span><span class="o">.</span><span class="n">last_batch</span> <span class="o">=</span> <span class="n">batch</span>
+</pre></div>
+</pre></div>
+<p>Two things to notice. First, the loop never stops — idle means <em>the loop ran
+and found nothing</em>, which is why ⑤ is a state the dashboard can read rather
+than a process that has died. Second, step 2 is the entire scheduler:
+<em>which requests, in what composition, run this pass?</em></p>
+<h2 id="the-one-rule-to-memorize-prefill-first">The one rule to memorize: prefill first</h2>
+<p><code>get_next_batch_to_run()</code> is long, but its decision reduces to one rule, and
+it is the single most important fact for reading the dashboard:</p>
+<blockquote>
+<p><strong>If there is prefill work, the prefill runs. Otherwise the decode batch
+runs.</strong></p>
+</blockquote>
+<p>Concretely (v0.5.21, reference engine):</p>
+<ul>
+<li>a prefill batch exists when a <strong>chunked request</strong> is in flight (its next
+  chunk must proceed regardless of anything else) or when the scheduler can
+  admit new requests from the waiting queue (Chapter 4 walks the admission);</li>
+<li>if so, the prefill batch is the pass — the comment in the source is the
+  whole policy: <code># Run prefill first if possible</code>;</li>
+<li>only when there is <em>no</em> prefill does the loop run the decode batch —
+  <code>update_running_batch()</code>, which also performs the KV safety check that can
+  trigger retraction (Chapter 4).</li>
+</ul>
+<p>So on this engine, <strong>a pass is either a prefill pass or a decode pass — not
+both.</strong> The running decoders produce no tokens during a prefill pass; their
+inter-token latency for that step is the full prefill pass's wall time plus
+whatever follows. (SGLang <em>can</em> mix the two — <code>enable_mixed_chunk</code> merges the
+prefill batch with the running decodes via <code>mix_with_running()</code>, the
+so-called <strong>mixed pass</strong> — but the flag is off on the reference engine, and
+the separate-pass behavior is what the dashboard shows.)</p>
+<p>This is why a big prefill "freezes" a stream's ITL without freezing the
+engine: during a 9,000-token prefill (three 4,096-chunk passes plus a tail),
+the other decoders get <em>no tokens at all</em> for those passes, then resume. The
+latency panel's ITL spike and the throughput panel's decode-rate dip are the
+same event seen from two sides.</p>
+<p>When a prefill batch finishes, its surviving requests join the decode world:
+on the next iteration <code>get_next_batch_to_run</code> filters the last batch and
+merges it into the running batch (<code>last_batch.filter_batch()</code> +
+<code>running_batch.merge_batch()</code>). From that pass on, the request is a decoder —
+one token per pass, forever until it finishes.</p>
+<h2 id="the-slot-cap">The slot cap</h2>
+<p><code>max_running_requests</code> = 4 on the reference engine: the hard cap on requests
+in the running batch. The cap is not a hardware limit — it is a
+<strong>latency/throughput trade the operator chose</strong>:</p>
+<ul>
+<li>every decode pass carries one token per running request; more requests →
+  more tokens per pass, but each pass gets longer, and <em>every</em> stream's ITL
+  in that pass stretches with it;</li>
+<li>each request also permanently occupies KV for its whole life (Chapter 3):
+  more running requests → more active KV → the admission gate (②) closes
+  sooner.</li>
+</ul>
+<p>The check is <code>get_num_allocatable_reqs()</code>: the running batch may grow only
+while the request pool and the other budgets allow it, bounded by
+<code>max_running_requests</code>. A fifth request doesn't slow the GPU down; it sits in
+<code>waiting_queue</code>, and <code>num_queue_reqs &gt; 0</code> is <strong>bubble ①</strong>. ① is a <em>slot</em>
+story, not a GPU story: the machine can be fully busy while ① is lit.</p>
+<p>One subtlety that pays off when reading the gauges: an in-flight <em>chunked</em>
+request is not yet in the running batch — it only joins at prefill
+completion (the merge above). So <code>num_running_reqs</code> counts <em>decoding</em>
+requests; a long prefill can be in progress while the running count stays at
+the old number. "Running" on this dashboard means "decoding right now."</p>
+<h2 id="order-who-gets-in-first">Order: who gets in first</h2>
+<p>The <code>waiting_queue</code> is re-ordered every pass by the schedule policy
+(<code>SchedulePolicy.calc_priority</code>, <code>schedule_policy.py</code>). The reference engine
+runs <strong><code>fcfs</code></strong> — arrival order, no reordering (an explicit priority can
+override it when priority scheduling is enabled). SGLang also ships
+cache-aware policies — <code>lpm</code> (longest-prefix-match first), <code>dfs-weight</code>,
+<code>hrrn</code>, <code>shortest-prefill-first</code> — which reorder the queue so that requests
+whose prompts are already in the radix cache get admitted first, skipping
+prefill work (Chapter 3). The policy is part of what ① measures: <em>who waits,
+and for how long, is a policy choice.</em> The dashboard's config line shows
+which one you're watching.</p>
+<h2 id="a-pass-by-pass-trace-on-the-reference-engine">A pass-by-pass trace on the reference engine</h2>
+<p>Setup: 4 slots, 4,096 chunk, 400,491-token KV pool, fcfs, separate
+prefill/decode passes. Steady state: four decode requests running —
+including, if you're reading this on the machine next to it, <em>this
+conversation</em>.</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>step</th>
+<th>pass contents</th>
+<th>what the dashboard shows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P0</td>
+<td>4 decode tokens (one per stream)</td>
+<td>steady decode rate (~300–600 tok/s); flat ITL</td>
+</tr>
+<tr>
+<td>one request finishes</td>
+<td>—</td>
+<td>running 4→3; the prompt counter jumps by its prompt size → <strong>④ spike</strong> in the throughput panel</td>
+</tr>
+<tr>
+<td>a 9,000-token request arrives</td>
+<td>—</td>
+<td>the freed slot admits it: <code>queue</code> stays 0 while it prefills; free KV drops ~4,096 for chunk 1</td>
+</tr>
+<tr>
+<td>P1</td>
+<td>prefill chunk 1 (4,096) — decoders wait</td>
+<td>the pass stretches; the 3 decoders get no token this pass → <strong>ITL blip</strong> in the latency panel</td>
+</tr>
+<tr>
+<td>P2</td>
+<td>prefill chunk 2 (4,096)</td>
+<td>same shape; KV pressure grows</td>
+</tr>
+<tr>
+<td>P3</td>
+<td>prefill chunk 3 (808)</td>
+<td>prefill done; next iteration merges the request into the running batch</td>
+</tr>
+<tr>
+<td>P4…</td>
+<td>4 decode tokens</td>
+<td>full batch again; ITL recovers</td>
+</tr>
+<tr>
+<td>the 9k request finishes</td>
+<td>—</td>
+<td>running 4→3; prompt counter jumps ~9,000 in one window → <strong>④ spike</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>Three things in that trace are worth staring at:</p>
+<ul>
+<li><strong>④ fires at completion, not during prefill.</strong> <code>prompt_tokens_total</code> is
+  batched at request completion (Chapter 6), so the big-prefill spike appears
+  when the request <em>finishes</em>. The prefill passes themselves leave a
+  different trace: an ITL blip and a brief dip in decode rate (longer passes
+  ⇒ fewer passes per second ⇒ fewer decode tokens per second).</li>
+<li><strong>② can close mid-trace.</strong> If free tokens drop below 4,096 between P1 and
+  P2, <em>new</em> prefill is blocked — but the in-flight chunk keeps going
+  (Chapter 4). The KV panel shows this as the free region getting squeezed
+  against the gate line; the chip and the gate read the same number on
+  purpose.</li>
+<li><strong>① is a slot story, not a GPU story.</strong> If a <em>fifth</em> request arrived
+  during P1–P3, it would queue the whole time: <code>queue = 1</code> keeps ① lit while
+  the GPU is fully committed to prefill. A request waiting for a slot is
+  waiting even while the machine is busy.</li>
+</ul>
+<h2 id="the-six-bubbles-as-statements-about-pass-composition">The six bubbles as statements about pass composition</h2>
+<p>With the pass as the unit, the monitor's six "bubbles" become clean claims
+about what passes contain. (Their exact detection rules are Chapter 10; this
+is the vocabulary.)</p>
+<ul>
+<li><strong>① queue / slots</strong> — passes are running and the queue is non-empty: work
+  exists that has no slot.</li>
+<li><strong>② KV gate</strong> — the next pass cannot take <em>new</em> prefill: the KV admission
+  gate is closed.</li>
+<li><strong>③ prefill starved</strong> — for ~10 s, passes contained <em>only</em> decode: the
+  prefill half of the workload is empty. This is an inference, and it has a
+  deliberate ambiguity: "no prompt tokens" is true both when prefill is
+  <em>starved</em> (blocked by ②, or out-scheduled) and when there is simply
+  <em>nothing to prefill</em> (queue empty). ① and ② are what disambiguate — which
+  is why ③ is labeled "(inferred)" and never presented alone.</li>
+<li><strong>④ big prefill</strong> — a big prefill just <em>completed</em>: the batched-counter
+  spike is the afterimage of the heavy prefill passes a few seconds earlier.</li>
+<li><strong>⑤ idle</strong> — no passes at all: the scheduler's idle counter is running.</li>
+<li><strong>⑥ light decode</strong> — passes are running but the decode half is thin
+  (1–2 requests): short passes, under-filled GPU, low total decode rate.</li>
+</ul>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>#</th>
+<th>name</th>
+<th>what's waiting</th>
+<th>engine signal</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>①</td>
+<td>queue / slots</td>
+<td>a request waits for a free running slot</td>
+<td><code>num_queue_reqs &gt; 0</code></td>
+</tr>
+<tr>
+<td>②</td>
+<td>KV gate</td>
+<td>a prefill chunk waits for free KV tokens</td>
+<td><code>kv_available_tokens &lt; chunk</code></td>
+</tr>
+<tr>
+<td>③</td>
+<td>prefill starved</td>
+<td>prefill gets no pass time; decode dominates</td>
+<td><em>(inferred — Chapter 10)</em></td>
+</tr>
+<tr>
+<td>④</td>
+<td>big prefill</td>
+<td>one long prompt hogs passes (by design)</td>
+<td>large prompt-token delta</td>
+</tr>
+<tr>
+<td>⑤</td>
+<td>idle</td>
+<td>nothing running, nothing queued</td>
+<td><code>running == 0 and queue == 0</code></td>
+</tr>
+<tr>
+<td>⑥</td>
+<td>light decode</td>
+<td>a small decode batch under-fills the GPU</td>
+<td>low per-token decode rate</td>
+</tr>
+</tbody>
+</table></div>
+<p>Two of these are <em>harmful</em> bubbles (①②③⑥ — wasted capacity or latency), one
+is <em>harmless but visible</em> (④ — a big prefill is doing real work), and one is
+<em>neutral</em> (⑤ — the engine is simply idle). The monitor's job is to surface
+all six, label which are real, and show <em>why</em> each is on.</p>
+<h2 id="why-2-gpus-can-serve-4-concurrent-requests">Why 2 GPUs can serve 4 concurrent requests</h2>
+<p>The config line reads <code>TP=2 · 4 running slots</code>, and the first question is:
+two GPUs, so two requests?</p>
+<p><strong>No. Tensor parallelism splits the <em>model</em> across GPUs; it does not split
+the <em>requests</em>.</strong> The "2" and the "4" answer different questions.</p>
+<p><strong>What TP=2 actually does.</strong> Each GPU holds half of every layer's weight
+matrices, and every forward pass requires <em>both</em> GPUs, exchanging activations
+at each layer. From the model's point of view, the 2-GPU box is one machine
+with more HBM capacity and bandwidth — that is all TP buys: it lets a model
+that would not fit on one GPU (here, 27B at NVFP4, plus a large KV pool) run
+as a <em>single instance</em>. Double the TP and you get a bigger model or a bigger
+KV pool, not more concurrent requests.</p>
+<p><strong>Then where does the "4" come from?</strong> From the economics of continuous
+batching above:</p>
+<ul>
+<li><strong>The weights are paid for once and shared by every in-flight request.</strong>
+  The ~27B model at 4-bit (order of magnitude: a little over 15 GB in total,
+  split across the two GPUs) sits in HBM whether 1 or 4 requests are running.
+  Adding a request adds <em>no</em> weights.</li>
+<li><strong>Each request adds only its KV cache</strong> — one entry per token of its
+  conversation (hundreds of KB per token, order of magnitude), growing by one
+  entry per generated token. So concurrency is bought with KV-pool space, not
+  GPU count: with a 400,491-token pool, four long-context agent conversations
+  use a fraction of it, and the rest is left for the radix cache.</li>
+<li><strong>Pass latency also caps it.</strong> Every decode pass carries up to 4 decode
+  tokens (one per running request); the pass's duration is the decode ITL for
+  <em>every</em> request in that pass. Bigger running batch → more total
+  tokens/second, but longer passes and higher per-stream latency.
+  <code>max_running_requests = 4</code> is the balance the operator chose between those
+  two; it is a configuration value, not physics — push it up and the KV
+  budget (②) or the ITL budget complains first.</li>
+</ul>
+<p>So the full chain is: 2 GPUs → one model instance (TP=2) → one shared weight
+set + one 400,491-token KV pool → room and acceptable pass latency for ~4
+long-context conversations → the slot cap set to 4.</p>
+<p>The dashboard can check this arithmetic live: with 3 requests running, the
+decode rate reads ~480 tok/s — ≈ 160 tok/s <em>per stream</em> — which is exactly
+why ⑥ (light decode) fires as the running count shrinks: total decode rate
+is streams × per-stream speed, and the panel shows the product.</p>
+<p><strong>If you want more concurrency, add replicas, not tensor.</strong> The scaling knob
+for request <em>count</em> is <strong>data parallelism</strong>: N model replicas, each with its
+own GPU group and its own KV pool, fronted by a router. TP scales "how big a
+model / how much KV per request"; DP scales "how many requests at once". On
+this stack, DP looks like a second SGLang instance (possibly on another
+node) — and each replica would appear as its own engine with its own
+metrics, and therefore its own instance of this dashboard.</p>
+<h2 id="where-this-leaves-us">Where this leaves us</h2>
+<p>The pass is the unit of time; the KV pool is the unit of space. Chapter 3 is
+the pool — the fixed budget every pass draws on, and the radix tree that
+makes it stretch. Chapter 4 is what happens when it runs out.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="01-two-phases.html"><span>PREV · chapter 01</span><strong>Prefill and decode</strong></a><a class="pager-card pager-next" href="03-kv-cache.html"><span>NEXT · chapter 03</span><strong>The KV cache</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

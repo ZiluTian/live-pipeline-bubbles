@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>14 · Pitfalls &amp; lessons — Pipeline Bubbles</title>
+<meta name="description" content="Every bug that mattered — including a deque that doesn&#x27;t slice — and the design choice each one forced.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="14">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch active" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#1-leinf-crashed-the-parser">1. `le=&quot;+Inf&quot;` crashed the parser</a><a class="side-h2" href="#2-every-gauge-read-exactly-2×-too-high">2. Every gauge read exactly 2× too high</a><a class="side-h2" href="#3-token_usage-said-39-while-the-pool-was-97-occupied">3. `token_usage` said 39% while the pool was 97% occupied</a><a class="side-h2" href="#4-the-prompt-token-rate-was-flat-then-spiked-—-and-nobody-believed-it">4. The prompt-token &quot;rate&quot; was flat, then spiked — and nobody believed it</a><a class="side-h2" href="#5-bubble-②-flickered-on-a-clause-that-meant-nothing">5. Bubble ② flickered on a clause that meant nothing</a><a class="side-h2" href="#6-get-apiprobetailidp1-returned-404">6. `GET /api/probe/tail?id=P1` returned 404</a><a class="side-h2" href="#7-probes-finished-with-zero-tokens-and-null-itl">7. Probes finished with zero tokens and null ITL</a><a class="side-h2" href="#8-there-is-no-per-request-telemetry-—-so-we-stopped-asking-for-it">8. There is no per-request telemetry — so we stopped asking for it</a><a class="side-h2" href="#9-a-counter-went-backwards-and-the-dashboard-went-negative">9. A counter went backwards and the dashboard went negative</a><a class="side-h2" href="#10-file-was-never-going-to-be-enough">10. `file://` was never going to be enough</a><a class="side-h2" href="#11-the-lock-has-exactly-one-rule">11. The lock has exactly one rule</a><a class="side-h2" href="#12-deque-has-no-slicing">12. `deque` has no slicing</a><a class="side-h2" href="#invariants-we-keep-testing-against">Invariants we keep testing against</a><a class="side-h2" href="#what-wed-do-differently">What we&#x27;d do differently</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part III · Chapter 14 · 8 min read</div>
+  <h1>Pitfalls &amp; lessons</h1>
+  <p class="chapter-blurb">Every bug that mattered — including a <code>deque</code> that doesn't slice — and the design choice each one forced.</p>
+  <p class="dropcap">Every non-obvious design decision in this project exists because something
+broke first. This chapter is the post-mortem collection: what failed, why,
+what fixed it, and the rule that now keeps it from recurring.</p>
+<h2 id="1-leinf-crashed-the-parser">1. <code>le="+Inf"</code> crashed the parser</h2>
+<p><strong>Symptom.</strong> First run: the whole poll loop died with <code>ValueError: could not
+convert string to float: '+Inf'</code>.
+<strong>Root cause.</strong> Histogram bucket edges are emitted as <em>quoted</em> labels —
+<code>le="0.1"</code>, <code>le="+Inf"</code> — and <code>float("+Inf")</code> with the quotes (or even
+bare <code>+Inf</code> through a naive split) isn't a number.
+<strong>Fix.</strong> Strip quotes from label values; map <code>+Inf</code> → <code>float('inf')</code>
+(Chapter 9).
+<strong>Lesson.</strong> Parse the format you actually receive; don't pattern-match from
+memory of the spec. The spec's examples hide the quoting.</p>
+<h2 id="2-every-gauge-read-exactly-2×-too-high">2. Every gauge read exactly 2× too high</h2>
+<p><strong>Symptom.</strong> <code>num_running_reqs</code> reported 8 on an engine with 4 slots.
+<strong>Root cause.</strong> TP=2: each tensor-parallel rank reports the same logical value
+on its own series, and the first parser summed all series by name.
+<strong>Fix.</strong> Strip rank labels (<code>tp_rank</code> et al.), collapse rank-duplicates by
+<strong>max</strong>, and only then sum across genuine label splits (Chapter 9's
+two-axis rule).
+<strong>Lesson.</strong> Verify aggregates against a known constant. "running ≤
+max_running" took ten seconds to check and would have saved a day of
+debugging downstream panels.</p>
+<h2 id="3-token_usage-said-39-while-the-pool-was-97-occupied">3. <code>token_usage</code> said 39% while the pool was 97% occupied</h2>
+<p><strong>Symptom.</strong> The KV panel looked "almost empty" during the exact moments the
+scheduler's gate was closing.
+<strong>Root cause.</strong> <code>token_usage = active / total</code> — it <strong>excludes</strong> the radix
+cache. The pool was <code>active + evictable + free == total</code>; the gauge showed
+only the first term.
+<strong>Fix.</strong> Verified the partition identity against raw <code>/metrics</code> at one instant
+(active 156,890 + evictable 232,121 + free 11,480 = 400,491, exactly). The
+dashboard now shows true occupancy (<code>kvUsed + kvEvict</code>) and the ② gate keys on
+free tokens only.
+<strong>Lesson.</strong> A metric named like a concept may not <em>be</em> that concept. Derive
+the partition, check the invariant, and use the terms that compose.</p>
+<h2 id="4-the-prompt-token-rate-was-flat-then-spiked-—-and-nobody-believed-it">4. The prompt-token "rate" was flat, then spiked — and nobody believed it</h2>
+<p><strong>Symptom.</strong> <code>prompt_tokens_total</code> looked broken: zero for minutes, then a
+jump of thousands.
+<strong>Root cause.</strong> It's not broken — it's <strong>batched at request completion</strong>. The
+engine ticks prompt/output token counters when a request finishes, not as
+tokens stream. Between completions the delta is exactly 0.
+<strong>Fix.</strong> Verified by timing the counter (a probe completion moved it by
+exactly its token count). The throughput panel was redesigned: decode rate
+comes from the <em>per-token</em> ITL <code>_count</code>, and prompt tokens render as labeled
+spikes — events, not a line (Chapter 12).
+<strong>Lesson.</strong> Before building UI, <strong>time the counter's ticks</strong>: fire one known
+request and watch which metrics move, and by how much. Metric <em>names</em>
+describe the engine's accounting, not its tick semantics.</p>
+<h2 id="5-bubble-②-flickered-on-a-clause-that-meant-nothing">5. Bubble ② flickered on a clause that meant nothing</h2>
+<p><strong>Symptom.</strong> The KV gate lit up intermittently with the pool half empty.
+<strong>Root cause.</strong> An early rule was <code>token_usage &gt;= 0.98 OR kvAvail &lt; chunk</code> —
+the OR clause was vestigial, from before we understood <code>token_usage</code>
+(pitfall 3). It fired on the wrong axis and made the gate untrustworthy.
+<strong>Fix.</strong> One condition, one definition: <code>kvAvail &lt; chunk</code>. Removed the
+clause; the gate now matches the scheduler's actual admission test.
+<strong>Lesson.</strong> When a flag has two clauses, ask whether both measure the same
+thing. If one clause is a leftover, it isn't "extra safety" — it's a second,
+contradictory definition.</p>
+<h2 id="6-get-apiprobetailidp1-returned-404">6. <code>GET /api/probe/tail?id=P1</code> returned 404</h2>
+<p><strong>Symptom.</strong> The live tail never loaded; probes otherwise fine.
+<strong>Root cause.</strong> The router compared the <strong>raw request path</strong> —
+<code>/api/probe/tail?id=P1</code> — against the literal string <code>/api/probe/tail</code>. The
+query string is part of <code>self.path</code>.
+<strong>Fix.</strong> Split on <code>?</code> before routing: route on the path, parse the query
+separately.
+<strong>Lesson.</strong> Route on the path, never on the raw URI. (This is the classic
+<code>http.server</code> footgun; it's a one-liner once you know where the <code>?</code> lives.)</p>
+<h2 id="7-probes-finished-with-zero-tokens-and-null-itl">7. Probes finished with zero tokens and null ITL</h2>
+<p><strong>Symptom.</strong> Fast probes reported a sane TTFT but <code>completion_tokens</code>
+behavior looked wrong and ITL was null on reasoning-model runs.
+<strong>Root cause.</strong> Qwen3 (a reasoning model) streams its <strong>thinking</strong> in
+<code>delta.reasoning_content</code> and the final answer in <code>delta.content</code>. A reader
+that only looked at <code>content</code> saw almost nothing — the engine <em>was</em>
+generating, into a field we weren't reading.
+<strong>Fix.</strong> <code>delta.get('content') or delta.get('reasoning_content')</code> — both are
+generated tokens, both count toward ITL, both render in the tail (Chapter 11).
+<strong>Lesson.</strong> The SSE payload is model-family-specific. Check the <em>actual
+bytes</em> of one streaming response before writing the parser, especially for
+reasoning models — and when a probe "produces nothing," suspect the reader,
+not the engine.</p>
+<h2 id="8-there-is-no-per-request-telemetry-—-so-we-stopped-asking-for-it">8. There is no per-request telemetry — so we stopped asking for it</h2>
+<p><strong>Symptom.</strong> The original design wanted to "watch the in-flight requests."
+<strong>Root cause.</strong> The engine exposes <strong>no per-request state over HTTP</strong>:
+<code>/get_load</code>, <code>/v1/get_load</code>, <code>/load</code> — all 404. The metrics are engine-level
+aggregates; request 42 is not addressable.
+<strong>Fix.</strong> The probe layer (Chapter 11): inject small, capped, <em>named</em> requests
+and time them ourselves. Labeled synthetic, in the UI and in the README.
+<strong>Lesson.</strong> Probe the API surface <strong>before</strong> designing the view. A whole
+feature (the probe layer) exists because of four 404s.</p>
+<h2 id="9-a-counter-went-backwards-and-the-dashboard-went-negative">9. A counter went backwards and the dashboard went negative</h2>
+<p><strong>Symptom.</strong> After an engine restart, rates showed large negative values for
+one window.
+<strong>Root cause.</strong> Counters reset to 0 on restart; <code>new − old &lt; 0</code>.
+<strong>Fix.</strong> <code>delta()</code> returns <code>None</code> on a negative result → the window renders
+<code>—</code> (Chapter 9). No "assume monotonic" papering over it.
+<strong>Lesson.</strong> Counters are valid only <em>between</em> restarts. Design the delta for
+the discontinuity, not against it.</p>
+<h2 id="10-file-was-never-going-to-be-enough">10. <code>file://</code> was never going to be enough</h2>
+<p><strong>Symptom.</strong> The first dashboard attempt was a static <code>index.html</code> that
+<code>fetch()</code>ed the engine directly.
+<strong>Root cause.</strong> The engine doesn't send CORS headers, and — more
+fundamentally — a static page can't <strong>inject</strong> probe requests through a
+browser (CORS again) and can't hold probe state.
+<strong>Fix.</strong> A local stdlib server (Chapter 7): the browser talks to <em>us</em> (same
+origin, no CORS), and we talk to the engine. The page gained its live JSON
+feed and the probe API in the same move.
+<strong>Lesson.</strong> When the data source has no API for your use case, the server
+exists to be the API — for the browser <em>and</em> for the engine.</p>
+<h2 id="11-the-lock-has-exactly-one-rule">11. The lock has exactly one rule</h2>
+<p><strong>Symptom (near-miss).</strong> Early on, a point could be observed by <code>snapshot()</code>
+mid-construction: gauges from the new poll, rates from the old.
+<strong>Root cause.</strong> The poll thread updated shared state field-by-field without
+holding the lock across the update.
+<strong>Fix.</strong> Build the point <em>inside</em> the critical section; snapshot() deep-copies
+point and history tail under the lock (Chapter 8).
+<strong>Lesson.</strong> At 2 Hz with short sections, one coarse lock and an iron rule —
+<em>"a point is born complete"</em> — beats any fine-grained scheme for
+correctness <em>and</em> readability.</p>
+<h2 id="12-deque-has-no-slicing">12. <code>deque</code> has no slicing</h2>
+<p><strong>Symptom.</strong> The first time a probe ran, every poll with <code>running &gt; 0</code> died
+with <code>TypeError: sequence index must be integer, not 'slice'</code> — and the trace
+being recorded in the same session went <em>quiet exactly where the activity
+was</em>, which was worse than the crash itself: a hole shaped like the event you
+were trying to capture.
+<strong>Root cause.</strong> A "micro-optimization" changed the ③ lookback from
+<code>list(prior)[-21:-1]</code> to <code>prior[-21:-1]</code>, assuming <code>deque</code> slices like
+<code>list</code>. It only supports <em>integer</em> indexing; a slice raises.
+<strong>Fix.</strong> <code>(prior if isinstance(prior, list) else list(prior))[-21:-1]</code> — the
+<code>list()</code> of a 2,400-slot deque is a C-level pointer copy, negligible at 2 Hz,
+while a recorded list slices directly.
+<strong>Lesson.</strong> Two parts. First: "obviously cheap" standard-library idioms are
+the ones to test against the <em>actual</em> container type, not the mental model.
+Second: when a recording has a suspiciously quiet stretch, check the
+recorder's stderr before trusting the data — the gap was in the pipeline, not
+in the engine.</p>
+<h2 id="invariants-we-keep-testing-against">Invariants we keep testing against</h2>
+<p>These four checks (Chapter 9) have caught every aggregation bug so far, and
+they're cheap enough to run by eye after any parser change:</p>
+<ol>
+<li><code>kvUsed + kvEvict + kvAvail == kvTotal</code> — the KV partition identity.</li>
+<li><code>running ≤ max_running</code> — rank misfold detector.</li>
+<li>idle ⇒ <code>decodeRate → 0</code> and <code>promptTokRate → 0</code> — stale-counter detector.</li>
+<li>probes: <code>ttft &lt; e2e</code>, and <code>completion_tokens == chunks counted</code> — reader
+   sanity (pitfall 7's check).</li>
+</ol>
+<h2 id="what-wed-do-differently">What we'd do differently</h2>
+<ul>
+<li><strong>Write Chapter 6 first, as a document, before any code.</strong> The metric
+  semantics table (kinds, tick behavior, label axes) is the real spec; the
+  code is its implementation. It cost iterations to learn; it should have been
+  written down first.</li>
+<li><strong>Name the signals logically from day one.</strong> The <code>LOGICAL</code> layer (Chapter 9)
+  is now load-bearing for portability; retrofitting indirection is always more
+  expensive than designing it in.</li>
+<li><strong>Time the counters before building panels.</strong> Half of the "this looks
+  broken" moments were the UI presenting batched data as continuous (pitfall
+  4). A fifteen-minute counter-timing probe per signal would have pre-empted
+  the panel redesigns.</li>
+<li><strong>Keep the measured/inferred line in the UI forever.</strong> Every temptation to
+  drop the "(inferred)" tag from ③ was a temptation to make a monitoring tool
+  a prediction tool. The tag is the product.</li>
+</ul>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="13-portability.html"><span>PREV · chapter 13</span><strong>Portability</strong></a><a class="pager-card pager-next" href="../index.html#contents"><span>Contents</span><strong>See the contents</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>06 · Reading the scheduler — Pipeline Bubbles</title>
+<meta name="description" content="Gauges vs counters vs histograms, TP-rank duplication, label splits, tick semantics, and how each scheduling decision shows up in a metric.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="06">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch active" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#prometheus-text-three-kinds-of-series">Prometheus text, three kinds of series</a><a class="side-h2" href="#sglangs-signals-grouped">SGLang&#x27;s signals, grouped</a><a class="side-h2" href="#from-decision-to-gauge">From decision to gauge</a><a class="side-h2" href="#the-traps-we-had-to-learn-the-hard-way">The traps we had to learn the hard way</a><a class="side-h2" href="#the-per-request-gap-why-probes-exist">The per-request gap (why probes exist)</a><a class="side-h2" href="#ground-truth-in-one-table">Ground truth, in one table</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part I · Chapter 06 · 7 min read</div>
+  <h1>Reading the scheduler</h1>
+  <p class="chapter-blurb">Gauges vs counters vs histograms, TP-rank duplication, label splits, tick semantics, and how each scheduling decision shows up in a metric.</p>
+  <p class="dropcap">Part I told you what the scheduler does: passes, pools, queues, gates,
+retractions. This chapter is the window: the engine's own telemetry, and what
+each signal actually says. Almost every bug in this project traced back to a
+wrong assumption about what a metric <em>means</em> — so before any monitor is
+designed, the engine gets interrogated.</p>
+<p>Our reference engine is <strong>SGLang</strong> (the model being served was
+<code>RadixArk/Qwen3.8-27B</code>, <code>TP=2</code>). The ideas transfer; the exact metric names are
+SGLang's (Chapter 13 shows how to remap them).</p>
+<h2 id="prometheus-text-three-kinds-of-series">Prometheus text, three kinds of series</h2>
+<p>The engine serves a Prometheus <code>/metrics</code> endpoint. Prometheus has three series
+kinds, and they behave completely differently:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>kind</th>
+<th>behavior</th>
+<th>how you read it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>gauge</strong></td>
+<td>can go up <em>or</em> down; the value <em>is</em> the current state</td>
+<td>read the latest value</td>
+</tr>
+<tr>
+<td><strong>counter</strong></td>
+<td>only ever increases (until a reset)</td>
+<td>read the <strong>delta</strong> between samples</td>
+</tr>
+<tr>
+<td><strong>histogram</strong></td>
+<td>a <code>_count</code> (samples) + <code>_sum</code> (total) + <code>_bucket</code> (le edges)</td>
+<td><code>_count</code> delta = events; <code>_sum/_count</code> delta = average</td>
+</tr>
+</tbody>
+</table></div>
+<p>Getting this wrong is the #1 way to build a "live" dashboard that shows garbage:
+plotting a counter as if it were a gauge gives you a ramp to infinity; reading a
+gauge's delta gives you noise.</p>
+<h2 id="sglangs-signals-grouped">SGLang's signals, grouped</h2>
+<p><strong>Gauges</strong> (current state, read directly):</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>num_running_reqs        # requests in a pass            -&gt;  &quot;running&quot;
+num_queue_reqs          # requests waiting for a slot   -&gt;  &quot;queue&quot;  (①)
+num_retracted_reqs      # requests retracted (KV pressure)
+kv_used_tokens          # ACTIVE kv tokens             -&gt;  &quot;kvUsed&quot;
+kv_available_tokens     # FREE kv tokens               -&gt;  &quot;kvAvail&quot; (②)
+kv_evictable_tokens     # radix-cache (evictable)      -&gt;  &quot;kvEvict&quot;
+max_total_num_tokens    # the pool size                -&gt;  &quot;kvTotal&quot;
+token_usage             # active/total  (NOT occupancy!)
+cache_hit_rate          # radix-cache hit rate
+gen_throughput          # engine&#x27;s own decode tok/s estimate
+decode_sum_seq_lens     # sum of context lengths in the decode batch
+</pre></div>
+<p><strong>Counters</strong> (monotonic; we use deltas):</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>prompt_tokens_total      # prompt tokens processed   (batched at completion!)
+generation_tokens_total  # output tokens generated   (batched at completion!)
+cached_tokens_total      # tokens served from radix cache
+evicted_tokens_total     # radix-cache tokens evicted
+scheduler_idle_seconds_total  # seconds the scheduler sat idle (a counter of time)
+</pre></div>
+<p><strong>Histograms</strong> (we use <code>_count</code> and <code>_sum</code>; <code>_bucket</code> for distributions):</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>e2e_request_latency_seconds   # full request latency
+time_to_first_token_seconds   # TTFT
+inter_token_latency_seconds   # ITL — one sample PER GENERATED TOKEN  (key!)
+queue_time_seconds            # time spent queued
+</pre></div>
+<h2 id="from-decision-to-gauge">From decision to gauge</h2>
+<p>The machinery of Chapters 2–5 leaves a precise map: every scheduling decision
+has an observable, and each one is a different <em>kind</em> of series. This is the
+contract the rest of the book implements:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>scheduling event (Part I)</th>
+<th>what moves</th>
+<th>how to read it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>admission (a request joins the running batch)</td>
+<td><code>num_running_reqs</code> up, <code>num_queue_reqs</code> down</td>
+<td>gauges, latest value</td>
+</tr>
+<tr>
+<td>waiting (①)</td>
+<td><code>num_queue_reqs &gt; 0</code></td>
+<td>gauge</td>
+</tr>
+<tr>
+<td>KV gate (②)</td>
+<td><code>kv_available_tokens</code> vs the engine's chunk size</td>
+<td>gauge vs config</td>
+</tr>
+<tr>
+<td>retraction</td>
+<td><code>num_retracted_reqs</code> ticks</td>
+<td>gauge tick (delta)</td>
+</tr>
+<tr>
+<td>decode work in a pass</td>
+<td><code>inter_token_latency_seconds_count</code></td>
+<td>counter delta = decode tok/s</td>
+</tr>
+<tr>
+<td>prefill work</td>
+<td><code>prompt_tokens_total</code></td>
+<td>counter, <strong>batched at completion</strong> (④)</td>
+</tr>
+<tr>
+<td>cache reuse</td>
+<td><code>cached_tokens_total</code>, <code>cache_hit_rate</code></td>
+<td>counter delta / gauge</td>
+</tr>
+<tr>
+<td>cache eviction</td>
+<td><code>evicted_tokens_total</code></td>
+<td>counter delta</td>
+</tr>
+<tr>
+<td>idle (⑤)</td>
+<td><code>scheduler_idle_seconds_total</code></td>
+<td>counter of time</td>
+</tr>
+<tr>
+<td>per-request latency</td>
+<td><code>time_to_first_token</code> / <code>inter_token_latency</code> / <code>e2e_request_latency</code></td>
+<td>histograms, Δsum/Δcount</td>
+</tr>
+</tbody>
+</table></div>
+<p>Notice the shape of the rows: the <em>states</em> of the scheduler (running, queued,
+free, cached) are gauges you can read directly; the <em>events</em> (a prefill, a
+completion, a retraction) only show up as <strong>deltas of counters</strong>, and some of
+those counters tick on the engine's own accounting schedule — the
+completion-batched prompt counter being the famous one (Trap 1 below). A
+monitor that ignores that distinction is a dashboard that shows garbage.</p>
+<h2 id="the-traps-we-had-to-learn-the-hard-way">The traps we had to learn the hard way</h2>
+<h3 id="trap-1-inter_token_latency-is-the-heartbeat">Trap 1: <code>inter_token_latency</code> is the heartbeat</h3>
+<p><code>inter_token_latency_seconds_count</code> ticks <strong>once per generated token</strong>, across all
+requests. So its per-second delta is, almost exactly, <strong>total decode tokens/second</strong>
+— the real-time decode rate. That single metric is the backbone of the "Token
+throughput" panel and of bubble ⑥.</p>
+<p>By contrast, <code>generation_tokens_total</code> and <code>prompt_tokens_total</code> are <strong>batched at
+request completion</strong> — they jump by the whole request's token count when a request
+finishes, and are flat (delta 0) between completions. If you plot them as a
+continuous rate you get a spiky mess that looks like a bug but isn't. The monitor
+therefore shows prompt tokens as <strong>labeled spikes</strong> (big-prefill ④), not a line.</p>
+<p><em>(We verified all of this empirically with a small counter-timing probe — see
+Chapter 14. Don't trust the metric name; time it.)</em></p>
+<h3 id="trap-2-tensor-parallel-ranks-duplicate-every-series">Trap 2: tensor-parallel ranks duplicate every series</h3>
+<p>With <code>TP=2</code>, the engine has two tensor-parallel ranks, and <strong>each rank reports the
+same logical value</strong> on its own series, distinguished by labels like
+<code>tp_rank="0"</code> / <code>tp_rank="1"</code>. Naively summing all series would double every
+number. The fix: <strong>collapse rank-duplicates by taking the max</strong> per logical series
+(the ranks agree, so max == either one). We strip the rank labels
+(<code>tp_rank</code>, <code>pp_rank</code>, <code>moe_ep_rank</code>, <code>dp_rank</code>, <code>pid</code>) before grouping.</p>
+<h3 id="trap-3-some-series-are-split-by-other-labels-and-must-be-summed">Trap 3: some series are split by <em>other</em> labels and must be summed</h3>
+<p>Not all label-splitting is duplication. <code>inter_token_latency_seconds</code> (and the
+other histograms) come in variants split by <code>is_streaming="true|false"</code> and
+<code>endpoint</code>. Those are <strong>different populations</strong> and must be <strong>summed</strong>, not
+maxed. Same for histogram <code>_bucket</code> edges: for a given <code>le</code>, sum the bucket
+counts across the label split.</p>
+<p>So the aggregation rule is label-aware, not one-size-fits-all:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">text</span></div><pre>strip rank labels  -&gt;  if the series now has a canonical label group, SUM within it
+rank-duplicate groups -&gt; MAX (they&#x27;re the same value)
+</pre></div>
+<p>Chapter 9 has the exact code.</p>
+<h3 id="trap-4-le-values-are-quoted-and-inf-is-a-string">Trap 4: <code>le=</code> values are quoted, and <code>+Inf</code> is a string</h3>
+<p>Histogram bucket edges are emitted as <code>le="0.1"</code>, <code>le="1.0"</code>, <code>le="+Inf"</code> —
+<strong>quoted</strong>. A naive <code>float(label_value)</code> fails on <code>"+Inf"</code> (and on the quotes).
+We strip quotes and map <code>+Inf</code> → <code>float('inf')</code>. (This was a real crash; see
+Chapter 14.)</p>
+<h3 id="trap-5-counters-reset">Trap 5: counters reset</h3>
+<p>When the engine restarts, every counter snaps back to 0. A delta then goes
+<em>negative</em>. We treat a negative counter delta as "reset — no data this window"
+and report <code>null</code> (the UI shows <code>—</code>) instead of a bogus negative rate.</p>
+<h3 id="trap-6-token_usage-is-not-occupancy">Trap 6: <code>token_usage</code> is not occupancy</h3>
+<p>Repeating Chapter 3 because it matters: <code>token_usage = active / total</code>, and it
+<strong>excludes</strong> the radix cache. Pool <em>occupancy</em> is <code>(active + evictable) / total</code>.
+We compute both, and the UI shows occupancy (the number that matches the ② gate).</p>
+<h2 id="the-per-request-gap-why-probes-exist">The per-request gap (why probes exist)</h2>
+<p>Here's the gap that defined a whole feature: <strong>the engine exposes no per-request
+state over HTTP.</strong> We checked — <code>/get_load</code>, <code>/v1/get_load</code>, <code>/load</code> are all 404.
+The metrics are engine-level aggregates. You cannot ask "what is request #42
+doing right now, and when did it start?"</p>
+<p>So to get a <em>named</em> request to follow (the per-request layer of the dashboard), we
+<strong>inject our own</strong> small synthetic requests and time them ourselves (Chapter 11).
+It's the only way to get per-request TTFT/ITL/E2E from this engine, and it's why
+the probe table is labeled "synthetic requests sent by this server."</p>
+<h2 id="ground-truth-in-one-table">Ground truth, in one table</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>signal</th>
+<th>kind</th>
+<th>read as</th>
+<th>pitfall if you get it wrong</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>running, queue</td>
+<td>gauge</td>
+<td>latest value</td>
+<td>—</td>
+</tr>
+<tr>
+<td>kv used/free/evict/total</td>
+<td>gauge</td>
+<td>latest value</td>
+<td><code>token_usage</code> ≠ occupancy</td>
+</tr>
+<tr>
+<td>decode tok/s</td>
+<td>counter (<code>itl _count</code>)</td>
+<td>delta / dt</td>
+<td>it's per-token; prompt counters are not</td>
+</tr>
+<tr>
+<td>prompt/ gen tokens</td>
+<td>counter</td>
+<td>delta (spiky)</td>
+<td>batched at completion, not continuous</td>
+</tr>
+<tr>
+<td>TTFT / ITL / E2E avg</td>
+<td>histogram</td>
+<td>Δsum / Δcount</td>
+<td>needs the matching <code>_count</code></td>
+</tr>
+<tr>
+<td>every series</td>
+<td>—</td>
+<td>collapse TP ranks (max)</td>
+<td>else you double-count</td>
+</tr>
+<tr>
+<td>label-split series</td>
+<td>—</td>
+<td>sum within group</td>
+<td>else you drop populations</td>
+</tr>
+</tbody>
+</table></div>
+<p>That table is the contract. Everything after this chapter is machinery for
+turning it into a picture, done correctly.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="05-blind-spots.html"><span>PREV · chapter 05</span><strong>What the scheduler can't see</strong></a><a class="pager-card pager-next" href="07-design-decisions.html"><span>NEXT · chapter 07</span><strong>Design decisions</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

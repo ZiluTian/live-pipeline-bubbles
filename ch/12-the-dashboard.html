@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12 · The dashboard — Pipeline Bubbles</title>
+<meta name="description" content="The four canvas panels, chips, bubble strip, probe table + tail, the replay transport, the walkthrough card, and the drawing choices.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="12">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch active" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#the-poll-loop">The poll loop</a><a class="side-h2" href="#the-chips">The chips</a><a class="side-h2" href="#the-four-panels">The four panels</a><a class="side-h2" href="#the-bubble-strip">The bubble strip</a><a class="side-h2" href="#the-probe-table-and-live-tail">The probe table and live tail</a><a class="side-h2" href="#the-replay-transport">The replay transport</a><a class="side-h2" href="#the-walkthrough-how-the-scheduler-works">The walkthrough (how the scheduler works)</a><a class="side-h2" href="#why-canvas-not-domsvg-and-no-chart-library">Why canvas, not DOM/SVG, and no chart library</a><a class="side-h2" href="#honesty-in-the-chrome">Honesty in the chrome</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part III · Chapter 12 · 13 min read</div>
+  <h1>The dashboard</h1>
+  <p class="chapter-blurb">The four canvas panels, chips, bubble strip, probe table + tail, the replay transport, the walkthrough card, and the drawing choices.</p>
+  <p class="dropcap">The front end is one static page (<code>live.html</code>), one stylesheet, and one
+~900-line script (<code>live.js</code>) with <strong>no dependencies</strong> — no chart library, no
+CDN, no build step. The server ships all three on one port, which is what made
+"a local server" the right call (Chapter 7, decision 6).</p>
+<h2 id="the-poll-loop">The poll loop</h2>
+<p>The page fetches <code>/api/snapshot</code> every 500 ms — the same cadence as the
+engine poll, so the UI is at most one cycle behind the truth. The snapshot is
+the whole world the page needs:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">json</span></div><pre><div class="highlight"><pre><span></span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"engine"</span><span class="p">:</span><span class="w"> </span><span class="s2">"http://…"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"server_info"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"model"</span><span class="p">:</span><span class="w"> </span><span class="s2">"…"</span><span class="p">,</span><span class="w"> </span><span class="nt">"tp"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="nt">"kv_total"</span><span class="p">:</span><span class="w"> </span><span class="mi">400491</span><span class="p">,</span><span class="w"> </span><span class="nt">"chunk_prefill"</span><span class="p">:</span><span class="w"> </span><span class="mi">4096</span><span class="p">,</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"model_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"…"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"poll"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"interval"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.5</span><span class="p">,</span><span class="w"> </span><span class="nt">"ok"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"stale_ms"</span><span class="p">:</span><span class="w"> </span><span class="mi">120</span><span class="w"> </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"now"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"running"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="nt">"queue"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"kvAvail"</span><span class="p">:</span><span class="w"> </span><span class="mi">850</span><span class="p">,</span><span class="w"> </span><span class="nt">"decodeRate"</span><span class="p">:</span><span class="w"> </span><span class="mi">412</span><span class="p">,</span><span class="w"> </span><span class="nt">"b1"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"bubbles"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"b1"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"bubble_notes"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"b1"</span><span class="p">:</span><span class="w"> </span><span class="s2">"queue clear"</span><span class="p">,</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"history"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="err">…~</span><span class="mi">240</span><span class="w"> </span><span class="err">poi</span><span class="kc">nts</span><span class="err">…</span><span class="w"> </span><span class="p">],</span>
+<span class="w">  </span><span class="nt">"probes"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="err">…las</span><span class="kc">t</span><span class="w"> </span><span class="mi">20</span><span class="err">…</span><span class="w"> </span><span class="p">],</span>
+<span class="w">  </span><span class="nt">"live_step"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"kind"</span><span class="p">:</span><span class="w"> </span><span class="s2">"decode"</span><span class="p">,</span><span class="w"> </span><span class="nt">"stats"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</pre></div>
+<p>The header's live dot is driven by <code>poll.ok</code> and <code>poll.stale_ms</code>: green when a
+snapshot arrived recently, red when polling has stopped — a dead engine is
+visible in the UI within about 1 s, not discovered later.</p>
+<h2 id="the-chips">The chips</h2>
+<p>The chip row is the "numbers you check first" strip: running/slots, queued,
+KV pool occupancy, decode tok/s, prompt Δ/window, cache-hit, completions/s,
+windowed TTFT/ITL/E2E, retractions.</p>
+<p>Two chips encode decisions from earlier chapters:</p>
+<ul>
+<li><strong>KV occupancy</strong> shows <em>true</em> pool occupancy, <code>kvUsed + kvEvict</code> over
+  <code>kvTotal</code>, with the free-token count next to it — <strong>not</strong> the engine's
+  <code>token_usage</code> gauge, which excludes the radix cache (Chapter 6, Trap 6).
+  The number on the chip and the number on the KV gate (②) are the same number,
+  deliberately: one definition, two places.</li>
+<li><strong>decode tok/s</strong> comes from the per-token ITL <code>_count</code> delta, not from the
+  engine's own <code>gen_throughput</code> gauge — the panel below cross-checks the two.</li>
+</ul>
+<h2 id="the-four-panels">The four panels</h2>
+<p>All four are <code>&lt;canvas&gt;</code> elements redrawn every snapshot, over a fixed window of
+the last ~240 points (≈ 2 min at 2 Hz). Common machinery: <code>drawGrid</code> (axes +
+"nice" integer or 1-2-5 ticks), <code>seriesLine</code> (stroked series), <code>seriesArea</code>
+(filled series), and a shared y-mapper that is either linear or log — so the
+axis logic is written once and reused.</p>
+<h3 id="①-requests-in-flight">① Requests in flight</h3>
+<p>Running requests as a filled bar against the <strong>running-slot cap</strong> (from
+<code>server_info.max_running</code>, 4 on the reference engine), with the <strong>queue
+depth stacked on top</strong> in a hatched gray — the visual definition of bubble ①:
+anything above the cap line is waiting. Retractions (KV pressure pushing
+requests out) tick as a small counter. When ① is active, the panel highlights.</p>
+<h3 id="②-kv-cache">② KV cache</h3>
+<p>A stacked area: <strong>active</strong> (blue) + <strong>evictable / radix-cache</strong> (amber) against
+the total budget, so the <em>shape</em> of the pool is visible — and the gate line:
+<code>total − chunk</code>. When the free region (everything above the stack) drops below
+one chunk, the gate closes and ② fires. The hint text under the panel spells
+out the active/cache distinction, because the first time you see a pool that's
+"97% full" while decode chugs along, the radix cache is the thing to explain.</p>
+<h3 id="③④⑥-token-throughput">③④⑥ Token throughput</h3>
+<p>This panel is where the counter semantics of Chapter 6 become layout:</p>
+<ul>
+<li><strong>decode tok/s</strong> (<code>decodeRate</code>) is a line — the engine's heartbeat, smooth
+  and continuous because ITL samples tick per token.</li>
+<li><strong>prompt tokens</strong> are <strong>not a line</strong>. The prompt counter is batched at
+  request completion, so plotting it as a rate gives spikes with flat
+  between. The panel instead draws each spike as a labeled vertical band with
+  its token count — big prefills (④) read as events, which is what they are.</li>
+<li>the engine's own <code>gen_throughput</code> gauge rides along as a dashed
+  cross-check of the measured decode rate.</li>
+</ul>
+<p>A design rule fell out of building this panel: <strong>plot a signal the way its
+source ticks.</strong> Per-token counters → lines; completion-batched counters →
+events. Forcing a batched counter into a line is the single most common way
+to make a real dashboard look broken.</p>
+<h3 id="latency-windowed-averages">Latency (windowed averages)</h3>
+<p>TTFT, ITL, and E2E window averages from the histogram deltas
+(Δsum/Δcount, Chapter 9), on a <strong>log scale</strong>. What they measure is the
+<em>inside</em> of a request only — each metric closes when the stream ends — so the
+gaps <em>between</em> requests (client-side work, e.g. tool execution in an agent
+loop) are not in these numbers; on a single-client engine those gaps show up
+as ⑤ instead (Chapter 5 covers that boundary at length). The reason for the
+log axis is a scale problem:
+TTFT on the reference engine sits around 50–200 ms while E2E runs into
+seconds — two orders of magnitude. A linear axis would flatten TTFT to the
+floor and make it unreadable, which defeats the point of having it. The
+log axis uses 1-2-5 ticks per decade so the grid stays honest.</p>
+<h2 id="the-bubble-strip">The bubble strip</h2>
+<p>Six cells, one per bubble: on-state color, the bubble's name, and the
+<strong>evidence note</strong> from <code>bubbles()</code> (Chapter 10). Cell ③ carries a permanent
+"(inferred)" tag. The strip sits directly above the panels because it's the
+answer to "what's happening?" and the panels are the answer to "show me."</p>
+<h2 id="the-probe-table-and-live-tail">The probe table and live tail</h2>
+<p>The bottom panel is the per-request layer (Chapter 11): the last 20 probes,
+newest first, with status, prompt/completion tokens, TTFT/ITL/E2E, and
+elapsed time. Live probes (<code>waiting</code> or <code>streaming</code>) get a highlight row and a
+pulsing status — and while any probe is live, the page polls
+<code>/api/probe/tail?id=P&lt;n&gt;</code> and renders the probe's text tail, so you watch the
+named request's output <strong>arrive</strong>, thinking blocks and all.</p>
+<p>The table is where the probe story lands: fire <code>burst ×4</code>, four rows appear as
+<code>waiting</code>, flip to <code>streaming</code> as slots free, and the chips above them (queue,
+decode rate, KV free) move in sync — the engine-level and request-level views
+telling the same story at different zooms.</p>
+<h2 id="the-replay-transport">The replay transport</h2>
+<p>When the snapshot's <code>mode</code> is <code>replay</code>, the header changes owners: the probe
+buttons disappear and a <strong>transport bar</strong> appears in their place (Chapter 8
+explains the server side; here is the UI). It renders the <code>replay</code> object the
+snapshot carries — <code>playing</code>, <code>speed</code>, <code>pos_frac</code>, <code>ts</code> — and every control is
+a <code>POST /api/replay</code>; the 500 ms poll only <em>paints</em> state, so the page holds no
+clock of its own and two tabs can't disagree about where playback is.</p>
+<ul>
+<li><strong>Play/pause</strong> (<code>⏸</code> / <code>▶</code>, <code>↻</code> at the end — one click restarts).</li>
+<li><strong>±60 s</strong> — <code>{"ts": &lt;current&gt; ∓ 60}</code>; the server clamps to the trace.</li>
+<li><strong>Speed</strong> — <code>1× 2× 4× 16× 64×</code> buttons (<code>{"speed": n}</code>); the active one is
+  painted from the server's state, and the server re-anchors playback so the
+  picture never jumps when speed changes.</li>
+<li><strong>Scrubber</strong> — a pointer-driven bar: <code>pointerdown/move</code> send <code>{"frac": 0..1}</code>
+  and paint the fill locally (the <code>scrubbing</code> flag stops the poll from
+  fighting the drag); <code>pointerup</code> hands control back to the pump.</li>
+<li><strong>Time readout</strong> — <code>3:12 / 8:34 · 14:22:31</code>: position over the trace
+  duration, then the <em>recorded</em> wall-clock time of the frame (the engine's
+  clock, not yours).</li>
+</ul>
+<p>The other chrome follows the mode: the header tag reads "replay · recorded
+trace", the live dot goes purple (<code>replay</code> / <code>replay · paused</code> / <code>replay ·
+end</code>), and the blurb + footer swap to say the data is a recorded trace going
+through the live pipeline. Symmetrically, live mode with <code>--record</code> shows a
+<code>● REC &lt;path&gt;</code> badge so nobody has to wonder why the trace file is growing.</p>
+<h2 id="the-walkthrough-how-the-scheduler-works">The walkthrough (how the scheduler works)</h2>
+<p>Replay doubles as a teaching tool, and the walkthrough is where that lands. A
+four-minute trace, played back, shows you <em>that</em> the scheduler did things;
+it does not tell you <em>what</em> each visible event means, or <em>why</em>. The
+walkthrough turns the recorded points into a step-by-step narration of the
+scheduling decisions — and it stays honest the same way everything else does:
+it only narrates what the gauges actually show. The card is a <strong>default
+feature of both pages</strong>: in replay it walks the recorded timeline with a
+source-level narration, and on <code>/live</code> it narrates the <em>current</em> situation
+(from the last two polls, high-level) — same card, same highlights, two
+registers, because live updates twice a second while replay has all day.</p>
+<h3 id="step-detection-server-side">Step detection (server side)</h3>
+<p><code>_detect_steps()</code> runs once, when the trace is ingested, over the same points
+array the replay pump plays — no second data path, no second parser. It walks
+the timeline in two passes:</p>
+<ol>
+<li><strong>Runs</strong> — maximal ranges where <code>running &gt; 0</code>. Each run opens with a beat:
+   an <em>arrival</em> if it started from idle, an <em>admission</em> if requests were
+   already queued. Inside a run, the running/queue transitions become beats:
+   running up → <em>admission</em>, running down → <em>completion</em> (or <em>retraction</em>,
+   when the <code>num_retracted_reqs</code> counter ticks up in the same window — that
+   one gauge is what tells "a request left because it finished" from "a
+   request was pushed out"), queue 0→n → <em>queued</em>, n→0 → <em>drain</em>.</li>
+<li><strong>Fillers</strong> — quiet stretches between beats long enough to matter become
+   <em>decode</em> steps (average running count and decode rate over the window),
+   and stretches where running <em>and</em> queue are both zero for ≥ 3 s become
+   <em>idle</em> steps — with the radix-cache occupancy at the end of the stretch,
+   because "idle" is exactly where "the pool is 96% full but nobody is using
+   it" becomes visible.</li>
+</ol>
+<p>Each step carries <code>{kind, start, end, stats}</code>. <code>start</code>/<code>end</code> are recorded-clock
+timestamps, and <code>stats</code> are just aggregates over that window: how many
+arrived, the queue's peak depth, the average decode rate, the prompt-token
+jump — plus the evidence the deep narration cites: KV occupancy at the step's
+end (active + cache, over the budget), free tokens against the chunk gate,
+the cache-hit rate, the windowed ITL, and the retraction delta when it
+matters. Blips are dropped (except the story beats themselves — a 0.5 s arrival
+is still an arrival), and a very busy trace caps at 60 steps, prioritizing
+beats over filler. The list ships in the snapshot as <code>replay.steps</code>.</p>
+<p>Note what the detector does <em>not</em> do: it never reads the trace's text. It is
+a state machine over the same gauges the live dashboard uses, so a step is
+only ever a restatement of numbers you can see in the panels — which is the
+whole point of a teaching tool that must not lie.</p>
+<h3 id="the-card-the-dots-the-highlights-client-side">The card, the dots, the highlights (client side)</h3>
+<p>The card is a <strong>default feature of both pages, not an add-on</strong>: <code>stepOpen</code>
+starts out <code>true</code>, so as soon as there is something to say — the trace
+ingested in replay, two ingested polls on <code>/live</code> — the card is on and
+narrating. Close it with the card's ✕ when you just want to watch the
+panels; while the card is closed, a "how it works" button appears next to the
+transport (where the transport would be, on <code>/live</code>) as the way back — it is
+hidden entirely while the card is on, so the default view carries no toggle
+for a default feature.</p>
+<p>In replay the card walks the detected step list:</p>
+<ul>
+<li><strong>The card</strong> sits below the transport: <code>step N / M</code> with the recorded time
+  span, a kind chip, a one-line title ("Concurrent arrival — 2 requests",
+  "Steady-state decode · 265 tok/s"), and a 2–3 sentence narration with the
+  step's stats interpolated in. The card <em>follows the cursor</em>: the current
+  step is the last one whose <code>start</code> is at or before the playback time, so
+  scrubbing, seeking, and auto-play all just work — no separate playback
+  state to keep in sync.</li>
+<li><strong>Navigation</strong> — <code>«</code> / <code>»</code> seek to a step's start (<code>{"ts": start}</code>, the same
+  control as any other seek), each step is a <strong>dot on the scrubber</strong> (click =
+  seek to it), and an <em>auto-play</em> checkbox sets 1× and lets the card advance
+  on its own.</li>
+<li><strong>Highlights</strong> — each kind highlights the bubbles and panel the narration
+  is talking about (arrival → ①②, completion → ④②, decode → ⑥, idle → ⑤②),
+  so while the story is told, the eye is pointed at the evidence.</li>
+</ul>
+<p>On <code>/live</code> the same card has one situation instead of a list: it narrates
+<code>s.live_step</code> (Chapter 8) with the high-level register — a couple of
+sentences, the current numbers, the same highlights — and re-renders on every
+poll, so the narration tracks the engine rather than a cursor. What it drops
+in that mode is the step machinery: no <code>«</code> / <code>»</code>, no auto-play, no scrubber
+dots (there is no recorded timeline), and the <code>step N / M</code> counter becomes a
+live clock.</p>
+<p>The narrations also carry the honest-facts list from Chapter 6, because a
+walkthrough is exactly where those facts get taught: prompt tokens batch at
+<em>completion</em>, so ④ lights at the <em>end</em> of a request's life, not the start of
+its prefill; a finished request's KV does not free up, it becomes evictable
+radix-cache; the slot count is continuous-batching economics, not a
+tensor-parallelism knob; and — with <code>enable_mixed_chunk</code> off on this engine —
+a pass is either prefill or decode, and prefill wins when it's due: the
+running decoders wait one pass, and that wait is the ITL blip (Chapter 2).
+The
+idle narration adds the last boundary: TTFT/ITL/E2E cover request-internal
+time only, so the time a client spends between turns (running a tool,
+composing the next prompt) is in none of the latency numbers — it shows up
+as ⑤.</p>
+<p>In replay the narration goes one level deeper still: it names the machinery.
+Each beat is grounded in the SGLang source (verified against v0.5.x) —
+<code>event_loop_normal()</code> in <code>scheduler.py</code> spinning the loop even when idle,
+<code>get_next_batch_to_run()</code> pulling the next request off the <code>waiting_queue</code>
+under the slot cap and the KV gate, <code>running_batch.merge_batch()</code>
+(<code>schedule_batch.py</code>) joining finished prefills into the decode batch,
+<code>check_decode_mem()</code> /
+<code>retract_decode()</code> when the pool can't cover the next decode step,
+<code>release_kv_cache()</code> handing a finished request's KV to the radix tree, and
+<code>match_prefix()</code> / <code>evict()</code> deciding what the next prefill gets to skip. A
+teaching tool that cites its sources: every number in the narration comes
+from the trace's own gauges, and every function name can be opened and
+followed.</p>
+<h2 id="why-canvas-not-domsvg-and-no-chart-library">Why canvas, not DOM/SVG, and no chart library</h2>
+<p>At 2 Hz × 240 points × 4 panels, a DOM/SVG chart means mutating hundreds of
+elements per snapshot; canvas means one <code>clearRect</code> and a few <code>stroke()</code>
+calls. Full-redraw canvas is trivially fast at this size and keeps the whole
+front end to vanilla JS.</p>
+<p>No chart library is a portability decision, not an aesthetic one: the monitor
+has to run on a LAN where there may be no CDN, and "one file, stdlib only"
+should hold end to end — server <em>and</em> client. The cost (hand-rolled axes,
+ticks, legends) is the same cost as the hand-rolled Prometheus parser: small,
+and fully readable.</p>
+<h2 id="honesty-in-the-chrome">Honesty in the chrome</h2>
+<p>The footer states the method in plain words: which gauges, which aggregation
+(rank-dup collapsed, label-split summed), and the per-request gap — "the
+engine exposes no per-request state over HTTP; probes are the per-request
+layer." A dashboard that explains its own epistemology in the footer is one
+you can trust when the numbers disagree with your expectation: you know
+<em>which side</em> of measured/inferred the surprise came from.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="11-probe-layer.html"><span>PREV · chapter 11</span><strong>The probe layer</strong></a><a class="pager-card pager-next" href="13-portability.html"><span>NEXT · chapter 13</span><strong>Portability</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>

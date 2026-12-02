@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11 · The probe layer — Pipeline Bubbles</title>
+<meta name="description" content="Why probes exist, SSE streaming, reasoning models, the TTFT/ITL/E2E math, caps, and the live tail.">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="../style.css">
+<script src="../book.js" defer></script>
+</head>
+<body data-ch="11">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="topbar-brand" href="../index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="../index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+<div class="layout">
+<aside class="sidebar" id="sidebar">
+<nav class="chapters" aria-label="Chapters">
+<div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch active" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
+</nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#what-a-probe-is">What a probe is</a><a class="side-h2" href="#why-probes-are-capped">Why probes are capped</a><a class="side-h2" href="#the-sse-read-loop">The SSE read loop</a><a class="side-h2" href="#the-timing-model">The timing model</a><a class="side-h2" href="#bookkeeping">Bookkeeping</a><a class="side-h2" href="#why-not-use-the-engines-own-request-ids">Why not use the engine&#x27;s own request ids?</a></nav>
+</aside>
+<main class="content">
+<article>
+  <div class="chapter-eyebrow">Part II · Chapter 11 · 5 min read</div>
+  <h1>The probe layer</h1>
+  <p class="chapter-blurb">Why probes exist, SSE streaming, reasoning models, the TTFT/ITL/E2E math, caps, and the live tail.</p>
+  <p class="dropcap">The engine exposes <strong>no per-request state over HTTP</strong> (Chapter 6). So the
+per-request layer of the dashboard — the table that follows a <em>named</em> request
+through queue → prefill → decode — cannot be read; it must be <strong>sent</strong>. Probes
+are small synthetic requests that this monitor injects into the engine and
+times itself.</p>
+<h2 id="what-a-probe-is">What a probe is</h2>
+<p>Three kinds, chosen to span the interesting part of the request-size spectrum
+without loading the engine:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>kind</th>
+<th>prompt</th>
+<th>max_tokens</th>
+<th>purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>fast</code></td>
+<td><code>Reply with the single word: pong</code></td>
+<td>32</td>
+<td>minimal round-trip: clean TTFT/ITL at near-zero queue</td>
+</tr>
+<tr>
+<td><code>med</code></td>
+<td>one short question + repeated filler sentence × 65 (~700 prompt tokens)</td>
+<td>192</td>
+<td>a representative short agent turn</td>
+</tr>
+<tr>
+<td><code>long</code></td>
+<td>the same shape × 170 (~1.6k prompt tokens)</td>
+<td>256</td>
+<td>a chunked-prefill-sized prompt — watch ④ fire</td>
+</tr>
+</tbody>
+</table></div>
+<p>The filler is deliberate: a deterministic prompt length means the prefill size
+is <em>known</em> before the request lands, so you can predict where it will show up
+in the KV gate and the prompt-token spikes.</p>
+<p>Each probe is a standard OpenAI-compatible chat completion, streamed:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">body</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">({</span>
+    <span class="s1">'model'</span><span class="p">:</span> <span class="n">model</span><span class="p">,</span>
+    <span class="s1">'messages'</span><span class="p">:</span> <span class="p">[{</span><span class="s1">'role'</span><span class="p">:</span> <span class="s1">'user'</span><span class="p">,</span> <span class="s1">'content'</span><span class="p">:</span> <span class="n">prompt</span><span class="p">}],</span>
+    <span class="s1">'temperature'</span><span class="p">:</span> <span class="mf">0.2</span><span class="p">,</span>
+    <span class="s1">'max_tokens'</span><span class="p">:</span> <span class="n">max_tokens</span><span class="p">,</span>
+    <span class="s1">'stream'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="s1">'stream_options'</span><span class="p">:</span> <span class="p">{</span><span class="s1">'include_usage'</span><span class="p">:</span> <span class="kc">True</span><span class="p">},</span>
+<span class="p">})</span><span class="o">.</span><span class="n">encode</span><span class="p">()</span>
+</pre></div>
+</pre></div>
+<p>Two details matter:</p>
+<ul>
+<li><strong><code>stream: true</code></strong> — the whole point is per-token timing; a non-streamed
+  completion gives you one latency number, not a stream of token arrivals.</li>
+<li><strong><code>stream_options.include_usage</code></strong> — the engine puts <code>prompt_tokens</code> /
+  <code>completion_tokens</code> in the <em>final</em> SSE chunk, so the table shows the token
+  counts the engine itself counted, not a client-side guess.</li>
+</ul>
+<h2 id="why-probes-are-capped">Why probes are capped</h2>
+<p>A monitor that distorts what it monitors is a lie with extra steps. The caps:</p>
+<ul>
+<li><strong>≤ 8 concurrent</strong> probes in flight (and <code>burst</code> is clamped to 8),</li>
+<li><strong>≤ 256 output tokens</strong> each (largest kind is 256),</li>
+<li>prompt sizes bounded at ~1.6k tokens.</li>
+</ul>
+<p>At these sizes, four concurrent probes against a 4-slot engine are a <em>probe</em>
+of the scheduler, not a load test — and that's exactly the exception we keep:
+<code>burst ×4</code> fills all running slots on the reference engine, so you can watch
+bubble ① <strong>form in real time</strong> (new requests queueing up as the four probes
+hold the batch). The UI labels the table "synthetic requests sent by this
+server" — the honesty contract again.</p>
+<h2 id="the-sse-read-loop">The SSE read loop</h2>
+<p>One daemon thread per probe reads the stream to completion:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="n">t0</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span>
+<span class="n">token_times</span> <span class="o">=</span> <span class="p">[]</span>
+<span class="k">try</span><span class="p">:</span>
+    <span class="n">p</span><span class="p">[</span><span class="s1">'started'</span><span class="p">]</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">time</span><span class="p">()</span>
+    <span class="k">with</span> <span class="n">urllib</span><span class="o">.</span><span class="n">request</span><span class="o">.</span><span class="n">urlopen</span><span class="p">(</span><span class="n">req</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mi">120</span><span class="p">)</span> <span class="k">as</span> <span class="n">resp</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">raw</span> <span class="ow">in</span> <span class="n">resp</span><span class="p">:</span>
+            <span class="n">line</span> <span class="o">=</span> <span class="n">raw</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="s1">'utf-8'</span><span class="p">,</span> <span class="s1">'replace'</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">line</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'data:'</span><span class="p">):</span>
+                <span class="k">continue</span>
+            <span class="n">payload</span> <span class="o">=</span> <span class="n">line</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="s1">'data:'</span><span class="p">):]</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">payload</span> <span class="o">==</span> <span class="s1">'[DONE]'</span><span class="p">:</span>
+                <span class="k">break</span>
+            <span class="n">obj</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">payload</span><span class="p">)</span>
+            <span class="n">usage</span> <span class="o">=</span> <span class="n">obj</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'usage'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">usage</span><span class="p">:</span>
+                <span class="n">p</span><span class="p">[</span><span class="s1">'prompt_tokens'</span><span class="p">]</span> <span class="o">=</span> <span class="n">usage</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'prompt_tokens'</span><span class="p">)</span>
+                <span class="n">p</span><span class="p">[</span><span class="s1">'completion_tokens'</span><span class="p">]</span> <span class="o">=</span> <span class="n">usage</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'completion_tokens'</span><span class="p">)</span>
+            <span class="n">choices</span> <span class="o">=</span> <span class="n">obj</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'choices'</span><span class="p">)</span> <span class="ow">or</span> <span class="p">[]</span>
+            <span class="k">if</span> <span class="n">choices</span><span class="p">:</span>
+                <span class="n">delta</span> <span class="o">=</span> <span class="n">choices</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'delta'</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{}</span>
+                <span class="n">content</span> <span class="o">=</span> <span class="n">delta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'content'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">delta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'reasoning_content'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span>
+                <span class="k">if</span> <span class="n">content</span><span class="p">:</span>
+                    <span class="n">now_mono</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span>
+                    <span class="n">token_times</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">now_mono</span><span class="p">)</span>
+                    <span class="o">...</span>
+                    <span class="k">if</span> <span class="n">p</span><span class="p">[</span><span class="s1">'status'</span><span class="p">]</span> <span class="o">==</span> <span class="s1">'waiting'</span><span class="p">:</span>
+                        <span class="n">p</span><span class="p">[</span><span class="s1">'status'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'streaming'</span>
+                        <span class="n">p</span><span class="p">[</span><span class="s1">'ttft'</span><span class="p">]</span> <span class="o">=</span> <span class="n">now_mono</span> <span class="o">-</span> <span class="n">t0</span>
+</pre></div>
+</pre></div>
+<p>Reading <code>for raw in resp</code> iterates the response body <strong>as the engine pushes</strong>
+— no polling, no buffering layer. Each <code>data:</code> line is one SSE event;
+<code>[DONE]</code> ends the stream.</p>
+<h3 id="the-reasoning_content-trap">The <code>reasoning_content</code> trap</h3>
+<p>The <code>delta.content</code>-only version of this loop returned <strong>zero</strong> tokens on
+reasoning models like Qwen3: their chain-of-thought streams in
+<code>delta.reasoning_content</code>, and only the short final answer in
+<code>delta.content</code>. The result: <code>ttft</code> measured fine (the first thinking chunk
+arrives early), but <code>ITL</code> was null and the live tail was empty — the probe
+<em>looked</em> broken while the engine was happily generating.</p>
+<p>The fix is the <code>or</code> chain above: <strong>either field carries generated tokens</strong>.
+Thinking and answer are both decode work, so both count toward ITL, and both
+show in the live tail (the tail makes the split visible: a long thinking block,
+then the answer). Lesson in Chapter 14.</p>
+<h2 id="the-timing-model">The timing model</h2>
+<p>Everything is on the <strong>monotonic clock</strong> — immune to wall-clock adjustments,
+and the right clock for measuring intervals:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>metric</th>
+<th>definition</th>
+<th>what it includes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ttft</code></td>
+<td>first content chunk − <code>t0</code></td>
+<td>network + queue wait + prefill + first-token decode. Honest <em>client-observed</em> TTFT — if the probe sat in queue ①, that wait is <em>in</em> the number, which is what you want to see.</td>
+</tr>
+<tr>
+<td><code>itl</code></td>
+<td><code>(last − first) / (n − 1)</code></td>
+<td>mean inter-token arrival across the probe's own stream</td>
+</tr>
+<tr>
+<td><code>e2e</code></td>
+<td>stream end − <code>t0</code></td>
+<td>the whole request, client-observed</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>ttft</code> has a fallback (first token time from <code>token_times</code>) in case usage
+arrives before any content; <code>itl</code> needs ≥ 2 tokens and is null otherwise
+(a 1-token completion has no inter-token interval — reporting 0 would be a
+lie in the other direction).</p>
+<h2 id="bookkeeping">Bookkeeping</h2>
+<p>The probes live in <code>self.probes</code> (a dict by id) plus a <code>deque(maxlen=30)</code>
+<code>probe_order</code> for recency, and an integer sequence:</p>
+<div class="codecard"><div class="codecard-bar"><span class="codecard-dots"><i></i><i></i><i></i></span><span class="codecard-lang">python</span></div><pre><div class="highlight"><pre><span></span><span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">lock</span><span class="p">:</span>
+    <span class="bp">self</span><span class="o">.</span><span class="n">probe_seq</span> <span class="o">+=</span> <span class="mi">1</span>
+    <span class="n">pid</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'P</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">probe_seq</span><span class="si">}</span><span class="s1">'</span>
+</pre></div>
+</pre></div>
+<p>Each probe carries:</p>
+<ul>
+<li>status machine: <code>waiting → streaming → done | error</code> (<code>waiting</code> until the
+  first content chunk — the queue time is real and visible),</li>
+<li><code>prompt_tokens</code> / <code>completion_tokens</code> from the final usage chunk,</li>
+<li><code>ttft</code> / <code>itl</code> / <code>e2e</code> from the loop above,</li>
+<li><code>text</code>: a <code>deque(maxlen=4000)</code> of content deltas — the ring buffer behind
+  the live tail, bounded so a long probe can't grow memory,</li>
+<li><code>error</code>: <code>repr(e)[:200]</code> on failure (a wrong model id, a 503, a timeout —
+  all readable in the table instead of silent).</li>
+</ul>
+<p><code>probe_summaries()</code> returns the last 20 probes (newest first) as flat dicts
+for <code>/api/probes</code> and the snapshot; <code>probe_tail(pid, chars=1500)</code> returns the
+last 1500 characters of one probe's text for <code>/api/probe/tail?id=P&lt;n&gt;</code> — the
+endpoint the dashboard polls while a probe is live, which is what makes the
+tail <em>stream</em> on the page.</p>
+<h2 id="why-not-use-the-engines-own-request-ids">Why not use the engine's own request ids?</h2>
+<p>You can't — that's the whole premise. Even where an engine leaks request ids
+in logs, nothing over HTTP answers "how long has request 42 been in queue?"
+The probe layer sidesteps the gap by <em>being</em> the request: we know its prompt
+length, we time its arrivals, and we know its fate from the stream itself. It
+is the only per-request layer this engine allows, and it's labeled as
+synthetic so nobody mistakes it for organic traffic.</p>
+</article>
+<nav class="pager"><a class="pager-card pager-prev" href="10-bubble-detection.html"><span>PREV · chapter 10</span><strong>Bubble detection</strong></a><a class="pager-card pager-next" href="12-the-dashboard.html"><span>NEXT · chapter 12</span><strong>The dashboard</strong></a></nav>
+</main>
+</div>
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="https://github.com/ZiluTian/live-pipeline-bubbles">source</a> · <a href="../index.html#honesty">a note on honesty</a> · <a href="../index.html#contents">contents</a></span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+</body>
+</html>
