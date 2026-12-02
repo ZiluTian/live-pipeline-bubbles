@@ -1,4 +1,4 @@
-# 04 · Architecture
+# 08 · Architecture
 
 The whole server is one class, `LiveMonitor`, plus an HTTP handler it builds and
 three threads. This chapter walks the structure top to bottom.
@@ -173,7 +173,7 @@ thing worth keeping is the **raw text**, not our parse of it.
 ```
 
 Raw text, not parsed values, for two reasons: it is **engine-agnostic** (the
-same file re-parses cleanly through the `--metrics` mapping of Chapter 9), and
+same file re-parses cleanly through the `--metrics` mapping of Chapter 13), and
 it survives parser fixes (a trace recorded today replays correctly through
 tomorrow's `server.py`). The cost is size: SGLang's dump is verbose (~150 KB
 per poll), so a clean 2 Hz session is ~1 GB/hour — record sessions, not days.
@@ -231,7 +231,7 @@ from that point, and a `replay` object carries `playing / speed / pos_frac /
 ts` for the transport plus the `steps` list for the walkthrough. Symmetrically,
 the live snapshot carries `live_step` — the current situation from
 `live_step()` above. What changes
-in the UI (Chapter 8): the wall clock becomes the recorded clock, the probe
+in the UI (Chapter 12): the wall clock becomes the recorded clock, the probe
 layer is disabled, the probe buttons are replaced by the transport bar, and the
 walkthrough card gets the step-by-step, source-level narration — while on
 `/live` the same card narrates `live_step` at a high level, refreshed every

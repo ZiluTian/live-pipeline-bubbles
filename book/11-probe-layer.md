@@ -1,6 +1,6 @@
-# 07 · The probe layer
+# 11 · The probe layer
 
-The engine exposes **no per-request state over HTTP** (Chapter 2). So the
+The engine exposes **no per-request state over HTTP** (Chapter 6). So the
 per-request layer of the dashboard — the table that follows a *named* request
 through queue → prefill → decode — cannot be read; it must be **sent**. Probes
 are small synthetic requests that this monitor injects into the engine and
@@ -108,7 +108,7 @@ arrives early), but `ITL` was null and the live tail was empty — the probe
 The fix is the `or` chain above: **either field carries generated tokens**.
 Thinking and answer are both decode work, so both count toward ITL, and both
 show in the live tail (the tail makes the split visible: a long thinking block,
-then the answer). Lesson in Chapter 10.
+then the answer). Lesson in Chapter 14.
 
 ## The timing model
 

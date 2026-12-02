@@ -1,9 +1,9 @@
-# 08 · The dashboard
+# 12 · The dashboard
 
 The front end is one static page (`live.html`), one stylesheet, and one
 ~900-line script (`live.js`) with **no dependencies** — no chart library, no
 CDN, no build step. The server ships all three on one port, which is what made
-"a local server" the right call (Chapter 3, decision 6).
+"a local server" the right call (Chapter 7, decision 6).
 
 ## The poll loop
 
@@ -40,7 +40,7 @@ Two chips encode decisions from earlier chapters:
 
 - **KV occupancy** shows *true* pool occupancy, `kvUsed + kvEvict` over
   `kvTotal`, with the free-token count next to it — **not** the engine's
-  `token_usage` gauge, which excludes the radix cache (Chapter 2, Trap 6).
+  `token_usage` gauge, which excludes the radix cache (Chapter 6, Trap 6).
   The number on the chip and the number on the KV gate (②) are the same number,
   deliberately: one definition, two places.
 - **decode tok/s** comes from the per-token ITL `_count` delta, not from the
@@ -73,7 +73,7 @@ out the active/cache distinction, because the first time you see a pool that's
 
 ### ③④⑥ Token throughput
 
-This panel is where the counter semantics of Chapter 2 become layout:
+This panel is where the counter semantics of Chapter 6 become layout:
 
 - **decode tok/s** (`decodeRate`) is a line — the engine's heartbeat, smooth
   and continuous because ITL samples tick per token.
@@ -92,7 +92,12 @@ to make a real dashboard look broken.
 ### Latency (windowed averages)
 
 TTFT, ITL, and E2E window averages from the histogram deltas
-(Δsum/Δcount, Chapter 5), on a **log scale**. The reason is a scale problem:
+(Δsum/Δcount, Chapter 9), on a **log scale**. What they measure is the
+*inside* of a request only — each metric closes when the stream ends — so the
+gaps *between* requests (client-side work, e.g. tool execution in an agent
+loop) are not in these numbers; on a single-client engine those gaps show up
+as ⑤ instead (Chapter 5 covers that boundary at length). The reason for the
+log axis is a scale problem:
 TTFT on the reference engine sits around 50–200 ms while E2E runs into
 seconds — two orders of magnitude. A linear axis would flatten TTFT to the
 floor and make it unreadable, which defeats the point of having it. The
@@ -101,13 +106,13 @@ log axis uses 1-2-5 ticks per decade so the grid stays honest.
 ## The bubble strip
 
 Six cells, one per bubble: on-state color, the bubble's name, and the
-**evidence note** from `bubbles()` (Chapter 6). Cell ③ carries a permanent
+**evidence note** from `bubbles()` (Chapter 10). Cell ③ carries a permanent
 "(inferred)" tag. The strip sits directly above the panels because it's the
 answer to "what's happening?" and the panels are the answer to "show me."
 
 ## The probe table and live tail
 
-The bottom panel is the per-request layer (Chapter 7): the last 20 probes,
+The bottom panel is the per-request layer (Chapter 11): the last 20 probes,
 newest first, with status, prompt/completion tokens, TTFT/ITL/E2E, and
 elapsed time. Live probes (`waiting` or `streaming`) get a highlight row and a
 pulsing status — and while any probe is live, the page polls
@@ -122,7 +127,7 @@ telling the same story at different zooms.
 ## The replay transport
 
 When the snapshot's `mode` is `replay`, the header changes owners: the probe
-buttons disappear and a **transport bar** appears in their place (Chapter 4
+buttons disappear and a **transport bar** appears in their place (Chapter 8
 explains the server side; here is the UI). It renders the `replay` object the
 snapshot carries — `playing`, `speed`, `pos_frac`, `ts` — and every control is
 a `POST /api/replay`; the 500 ms poll only *paints* state, so the page holds no
@@ -223,27 +228,34 @@ In replay the card walks the detected step list:
   so while the story is told, the eye is pointed at the evidence.
 
 On `/live` the same card has one situation instead of a list: it narrates
-`s.live_step` (Chapter 4) with the high-level register — a couple of
+`s.live_step` (Chapter 8) with the high-level register — a couple of
 sentences, the current numbers, the same highlights — and re-renders on every
 poll, so the narration tracks the engine rather than a cursor. What it drops
 in that mode is the step machinery: no `«` / `»`, no auto-play, no scrubber
 dots (there is no recorded timeline), and the `step N / M` counter becomes a
 live clock.
 
-The narrations also carry the honest-facts list from Chapter 2, because a
+The narrations also carry the honest-facts list from Chapter 6, because a
 walkthrough is exactly where those facts get taught: prompt tokens batch at
 *completion*, so ④ lights at the *end* of a request's life, not the start of
 its prefill; a finished request's KV does not free up, it becomes evictable
 radix-cache; the slot count is continuous-batching economics, not a
-tensor-parallelism knob; and a "mixed pass" is a prefill chunk sharing a
-forward pass with the one decode token every running stream produces.
+tensor-parallelism knob; and — with `enable_mixed_chunk` off on this engine —
+a pass is either prefill or decode, and prefill wins when it's due: the
+running decoders wait one pass, and that wait is the ITL blip (Chapter 2).
+The
+idle narration adds the last boundary: TTFT/ITL/E2E cover request-internal
+time only, so the time a client spends between turns (running a tool,
+composing the next prompt) is in none of the latency numbers — it shows up
+as ⑤.
 
 In replay the narration goes one level deeper still: it names the machinery.
 Each beat is grounded in the SGLang source (verified against v0.5.x) —
 `event_loop_normal()` in `scheduler.py` spinning the loop even when idle,
 `get_next_batch_to_run()` pulling the next request off the `waiting_queue`
 under the slot cap and the KV gate, `running_batch.merge_batch()`
-(`schedule_batch.py`) forming the mixed pass, `check_decode_mem()` /
+(`schedule_batch.py`) joining finished prefills into the decode batch,
+`check_decode_mem()` /
 `retract_decode()` when the pool can't cover the next decode step,
 `release_kv_cache()` handing a finished request's KV to the radix tree, and
 `match_prefix()` / `evict()` deciding what the next prefill gets to skip. A

@@ -530,16 +530,18 @@ function narrate(s) {
         `<b>⑤ idle:</b> no running requests, no queue — but the KV pool is not empty. ` +
         `${fmt(st.occ)} of ${fmt(st.total)} tokens (${st.total ? fmt(st.occ / st.total * 100) : 0}%) still hold ` +
         `<b>evictable radix-cache prefixes</b> from earlier conversations (grey band in the KV panel), so the next ` +
-        `request's prefill will be mostly a cache hit. When this client is the engine's only load, the pauses ` +
-        `<i>between</i> its tool calls look exactly like this.`];
+        `request's prefill will be mostly a cache hit. If a single client is the engine's only load, the pauses ` +
+        `<i>between</i> its requests — e.g. running a tool call and composing the next prompt — look exactly like ` +
+        `this. Note that those gaps are deliberately <b>not</b> in the TTFT / ITL / E2E numbers above: they measure ` +
+        `only the inside of a request, so client-side time between turns lands here, as ⑤, not in the Latency panel.`];
     case 'arrival':
       return [`Concurrent arrival — ${st.n} request${pl(st.n)}`,
         `<b>${st.n === 1 ? 'A request arrives' : fmt(st.n) + ' requests arrive at the same time'}</b> ` +
         `and ${st.n === 1 ? 'is' : 'are all'} admitted at once: running slots are free ` +
         `and the KV gate (②) is open, so no queue forms (① stays off). What happens next is the heart of ` +
-        `<b>continuous batching</b>: each prompt is prefilled in chunks of ≤ ${fmt(chunk)} tokens, and those chunks ` +
-        `<i>share forward passes</i> with the one decode token every running stream produces — the <b>mixed pass</b>. ` +
-        `All ${fmt(st.run)} streams progress in the same passes.`];
+        `<b>continuous batching</b>: each prompt is prefilled in chunks of ≤ ${fmt(chunk)} tokens. The scheduler runs ` +
+        `prefill first — a pass is either prefill or decode (mixed-chunk mode is off on this engine) — so the ` +
+        `running decoders wait through each prefill pass (that is the ITL blip) and resume once the prompt is done.`];
     case 'admission':
       return [`Admission from the queue`,
         `<b>${st.n} queued request${pl(st.n)} moved into the running batch.</b> Admissions happen pass by pass, under the ` +
@@ -572,15 +574,17 @@ function narrate(s) {
     case 'retraction':
       return [`KV pressure — retraction`,
         `<b>${st.n} running request${pl(st.n)} ${st.n === 1 ? 'was' : 'were'} retracted</b> — pushed out of the running batch to make room for a ` +
-        `prefill chunk (watch ②). Their KV is evicted to the cache, not discarded; they re-enter as prefill on a later ` +
-        `pass. Retraction is the engine's admission control under memory pressure: it prefers to delay a running stream ` +
-        `rather than stall a new one.`];
+        `decode step that doesn't fit (watch ②). Their KV is <b>discarded, not cached</b> — the pool needs those ` +
+        `tokens back instantly — and the requests re-enter the waiting queue, where they re-prefill later from what ` +
+        `other requests still have cached. Retraction is the engine's admission control under memory pressure: it prefers ` +
+        `to delay a running stream rather than stall new work.`];
     case 'prefill':
       return [`Big prefill in progress (④)`,
         `<b>${st.tok > 0 ? '+' + fmt(st.tok) + ' prompt tokens' : 'A long prompt is being prefilled'}</b> in the last window: ` +
         `SGLang accounts prompt tokens in batches, so ④ lights on windowed spikes. The work happens over several forward ` +
-        `passes — chunks of ≤ ${fmt(chunk)} tokens that <i>share</i> each pass with the running decodes (the mixed pass), ` +
-        `which is why a big prefill shows up here without freezing the throughput panel.`];
+        `passes — chunks of ≤ ${fmt(chunk)} tokens, each taking its <i>whole</i> pass (prefill first; mixed-chunk mode is ` +
+        `off on this engine). The running decoders wait through it: that is the ITL blip in the Latency panel, and the ` +
+        `reason decode rate dips while the prompt counter stays quiet until completion.`];
     case 'kvgate':
       return [`KV gate closed (②)`,
         `<b>Free KV tokens ${st.kvAvail != null ? fmt(st.kvAvail) : '—'} < one prefill chunk (${fmt(chunk)})</b>: no new prefill ` +
@@ -622,7 +626,11 @@ function narrateDeep(s) {
         `tree, ordered by the configured <code>eviction_strategy</code> and reclaimed LRU-first by <code>evict()</code> ` +
         `(grey band in the KV panel). The next request's <code>match_prefix()</code> matches the longest cached prefix, ` +
         `so only its uncached suffix gets prefilled — the cache-hit chip and <code>cached_tokens_total</code> count ` +
-        `exactly that.`];
+        `exactly that. And a boundary worth keeping straight: this idle time includes client-side time. On a ` +
+        `single-client agent, an idle stretch like this is usually the harness running a tool call and composing ` +
+        `the next prompt — a gap no TTFT/ITL/E2E histogram ever sees, because those metrics close when the ` +
+        `request's stream ends. The gap therefore lands here, in ` +
+        `<code>scheduler_idle_seconds_total</code>, not in the latency panel.`];
     case 'arrival':
       return [`Concurrent arrival — ${st.n} request${pl(st.n)}`,
         `Between two polls <code>num_running_reqs</code> jumped 0 → ${st.run}` +
@@ -635,18 +643,21 @@ function narrateDeep(s) {
         `<code>get_num_allocatable_reqs</code>) and by <code>chunked_prefill_size</code> (${fmt(chunk)} prompt tokens per ` +
         `chunk). Each admitted prompt first runs <code>match_prefix()</code> (<code>radix_cache.py</code>)` +
         (st.hit != null ? ` — cache hit rate ${pct(st.hit)}% at this point:` : ' —') +
-        ` cached tokens are reused, the rest is prefilled chunk by chunk while the KV gate ② stays open. The prefill batch ` +
-        `is then joined to any running decodes by <code>running_batch.merge_batch()</code> ` +
-        `(<code>schedule_batch.py</code>) — the <b>mixed pass</b>: prefill chunks and decode tokens share one forward pass. ` +
+        ` cached tokens are reused, the rest is prefilled chunk by chunk while the KV gate ② stays open. While its chunks ` +
+        `run, the request is <i>not</i> in the running batch yet — a pass is prefill <i>or</i> decode (mixed-chunk mode is ` +
+        `off on this engine), and prefill wins when it is due, so the decoders wait one pass at a time. When the last chunk ` +
+        `lands, the next iteration merges it into the running batch (<code>last_batch.filter_batch()</code> + ` +
+        `<code>running_batch.merge_batch()</code>, <code>schedule_batch.py</code>); from that pass on it is a decoder. ` +
         `In this window the prompt-token counter accounts <b>+${fmt(st.tok)}</b> prompt tokens` +
         (st.tok >= 100 ? ' — the ④ spike you can see in the throughput panel' : '') + '.'];
     case 'admission':
       return [`Admission from the queue — running now ${st.run}/${slots}`,
         `<code>num_running_reqs</code> grew <b>+${st.n}</b> (the queue held ${st.q} request${pl(st.q)} at the start of this step). ` +
         `Admissions are <b>per forward pass</b>, not batched: when a completion frees a slot, the next pass's ` +
-        `<code>_get_new_batch_prefill_raw()</code> takes the next waiting request — arrival order under "${pol}" — and ` +
-        `<code>merge_batch()</code> appends it to the running batch in the <i>same</i> pass, so its prefill and the ongoing ` +
-        `decodes share that pass's compute. Two gates decide whether the queue actually drains: the ${slots}-request slot ` +
+        `<code>_get_new_batch_prefill_raw()</code> had been running its prefill chunks in the background all along — an ` +
+        `in-flight prefill is <i>not</i> in the running batch yet ("running" means "decoding right now"), so those passes ` +
+        `didn't move this counter. Now the last chunk has landed and <code>merge_batch()</code> added it to the running batch: ` +
+        `from this pass on it decodes with the others. Two gates decide whether the queue actually drains: the ${slots}-request slot ` +
         `cap (<code>max_running_requests</code>, a KV-budget sizing — not a hardware limit) and the KV gate ② — the request's ` +
         `first prefill chunk must fit in the free tokens (<code>kv_available_tokens</code>, here ` +
         `${st.kvAvail != null ? fmt(st.kvAvail) : '—'}). That is why ① can linger even with a free slot: free slot, ` +

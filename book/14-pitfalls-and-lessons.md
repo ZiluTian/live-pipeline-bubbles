@@ -1,4 +1,4 @@
-# 10 · Pitfalls & lessons
+# 14 · Pitfalls & lessons
 
 Every non-obvious design decision in this project exists because something
 broke first. This chapter is the post-mortem collection: what failed, why,
@@ -12,7 +12,7 @@ convert string to float: '+Inf'`.
 `le="0.1"`, `le="+Inf"` — and `float("+Inf")` with the quotes (or even
 bare `+Inf` through a naive split) isn't a number.
 **Fix.** Strip quotes from label values; map `+Inf` → `float('inf')`
-(Chapter 5).
+(Chapter 9).
 **Lesson.** Parse the format you actually receive; don't pattern-match from
 memory of the spec. The spec's examples hide the quoting.
 
@@ -22,7 +22,7 @@ memory of the spec. The spec's examples hide the quoting.
 **Root cause.** TP=2: each tensor-parallel rank reports the same logical value
 on its own series, and the first parser summed all series by name.
 **Fix.** Strip rank labels (`tp_rank` et al.), collapse rank-duplicates by
-**max**, and only then sum across genuine label splits (Chapter 5's
+**max**, and only then sum across genuine label splits (Chapter 9's
 two-axis rule).
 **Lesson.** Verify aggregates against a known constant. "running ≤
 max_running" took ten seconds to check and would have saved a day of
@@ -52,7 +52,7 @@ tokens stream. Between completions the delta is exactly 0.
 **Fix.** Verified by timing the counter (a probe completion moved it by
 exactly its token count). The throughput panel was redesigned: decode rate
 comes from the *per-token* ITL `_count`, and prompt tokens render as labeled
-spikes — events, not a line (Chapter 8).
+spikes — events, not a line (Chapter 12).
 **Lesson.** Before building UI, **time the counter's ticks**: fire one known
 request and watch which metrics move, and by how much. Metric *names*
 describe the engine's accounting, not its tick semantics.
@@ -89,7 +89,7 @@ behavior looked wrong and ITL was null on reasoning-model runs.
 that only looked at `content` saw almost nothing — the engine *was*
 generating, into a field we weren't reading.
 **Fix.** `delta.get('content') or delta.get('reasoning_content')` — both are
-generated tokens, both count toward ITL, both render in the tail (Chapter 7).
+generated tokens, both count toward ITL, both render in the tail (Chapter 11).
 **Lesson.** The SSE payload is model-family-specific. Check the *actual
 bytes* of one streaming response before writing the parser, especially for
 reasoning models — and when a probe "produces nothing," suspect the reader,
@@ -101,7 +101,7 @@ not the engine.
 **Root cause.** The engine exposes **no per-request state over HTTP**:
 `/get_load`, `/v1/get_load`, `/load` — all 404. The metrics are engine-level
 aggregates; request 42 is not addressable.
-**Fix.** The probe layer (Chapter 7): inject small, capped, *named* requests
+**Fix.** The probe layer (Chapter 11): inject small, capped, *named* requests
 and time them ourselves. Labeled synthetic, in the UI and in the README.
 **Lesson.** Probe the API surface **before** designing the view. A whole
 feature (the probe layer) exists because of four 404s.
@@ -112,7 +112,7 @@ feature (the probe layer) exists because of four 404s.
 one window.
 **Root cause.** Counters reset to 0 on restart; `new − old < 0`.
 **Fix.** `delta()` returns `None` on a negative result → the window renders
-`—` (Chapter 5). No "assume monotonic" papering over it.
+`—` (Chapter 9). No "assume monotonic" papering over it.
 **Lesson.** Counters are valid only *between* restarts. Design the delta for
 the discontinuity, not against it.
 
@@ -123,7 +123,7 @@ the discontinuity, not against it.
 **Root cause.** The engine doesn't send CORS headers, and — more
 fundamentally — a static page can't **inject** probe requests through a
 browser (CORS again) and can't hold probe state.
-**Fix.** A local stdlib server (Chapter 3): the browser talks to *us* (same
+**Fix.** A local stdlib server (Chapter 7): the browser talks to *us* (same
 origin, no CORS), and we talk to the engine. The page gained its live JSON
 feed and the probe API in the same move.
 **Lesson.** When the data source has no API for your use case, the server
@@ -136,7 +136,7 @@ mid-construction: gauges from the new poll, rates from the old.
 **Root cause.** The poll thread updated shared state field-by-field without
 holding the lock across the update.
 **Fix.** Build the point *inside* the critical section; snapshot() deep-copies
-point and history tail under the lock (Chapter 4).
+point and history tail under the lock (Chapter 8).
 **Lesson.** At 2 Hz with short sections, one coarse lock and an iron rule —
 *"a point is born complete"* — beats any fine-grained scheme for
 correctness *and* readability.
@@ -162,7 +162,7 @@ in the engine.
 
 ## Invariants we keep testing against
 
-These four checks (Chapter 5) have caught every aggregation bug so far, and
+These four checks (Chapter 9) have caught every aggregation bug so far, and
 they're cheap enough to run by eye after any parser change:
 
 1. `kvUsed + kvEvict + kvAvail == kvTotal` — the KV partition identity.
@@ -173,11 +173,11 @@ they're cheap enough to run by eye after any parser change:
 
 ## What we'd do differently
 
-- **Write Chapter 2 first, as a document, before any code.** The metric
+- **Write Chapter 6 first, as a document, before any code.** The metric
   semantics table (kinds, tick behavior, label axes) is the real spec; the
   code is its implementation. It cost iterations to learn; it should have been
   written down first.
-- **Name the signals logically from day one.** The `LOGICAL` layer (Chapter 5)
+- **Name the signals logically from day one.** The `LOGICAL` layer (Chapter 9)
   is now load-bearing for portability; retrofitting indirection is always more
   expensive than designing it in.
 - **Time the counters before building panels.** Half of the "this looks

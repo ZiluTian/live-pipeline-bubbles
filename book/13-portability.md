@@ -1,4 +1,4 @@
-# 09 · Portability
+# 13 · Portability
 
 The monitor was built on a specific engine (SGLang, one model, one host), but
 the *contract* it depends on is engine-agnostic. This chapter is the porting
@@ -112,13 +112,13 @@ Two semantic requirements matter more than the names:
    *(Verify each name against your build's actual dump — metric names have
    moved between releases; the file is a shape example, not a guarantee.)*
 
-3. **Run it** and check the four invariants from Chapter 5 by eye: nothing
+3. **Run it** and check the four invariants from Chapter 9 by eye: nothing
    negative, the KV partition adds up (where applicable), `running ≤ slots`,
    idle ⇒ zero rates.
 4. **Retune the bubble thresholds** (③'s 250 tok/s, ⑥'s 150 tok/s, ④'s 2000
    tok/window) against *this* engine's observed rates: fire `burst ×4`, read
    `decodeRate` with the batch full, set the thresholds between "full batch"
-   and "single stream" (Chapter 6, thresholds table).
+   and "single stream" (Chapter 10, thresholds table).
 
 ## Graceful degradation
 
@@ -142,7 +142,7 @@ wrong.
 
 - **Bind address defaults to `127.0.0.1`** — the dashboard is for you, on the
   machine next to the engine. `--host 0.0.0.0` exposes it on a LAN; the probe
-  API is the only state-changing endpoint, and it's capped (Chapter 7), but
+  API is the only state-changing endpoint, and it's capped (Chapter 11), but
   treat a LAN-exposed monitor as reachable, not private.
 - **Poll interval** (`--poll`) trades latency against engine load. 0.5 s is
   the default because one small GET every 0.5 s is negligible and 2 Hz is

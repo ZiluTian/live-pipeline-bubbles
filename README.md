@@ -23,8 +23,12 @@ synthetic **probe** requests let you follow a *named* request through
 - **Honest** — everything is measured from the engine except bubble ③, which is
   inferred and labeled as such on the page.
 
-> A companion **book** explains the design and implementation in depth:
-> [`book/00-contents.md`](book/00-contents.md).
+> A companion **book** — [Pipeline Bubbles](https://zilutian.github.io/live-pipeline-bubbles/) —
+> is a course in LLM inference scheduling (prefill & decode, continuous
+> batching, the KV cache and radix tree, chunked prefill, retraction, the
+> blind spots) told with this monitor as the instrument: every scheduling
+> decision gets a chapter, and every bubble in the dashboard gets a source.
+> [Table of contents](book/00-contents.md).
 
 ## Demo
 
@@ -91,6 +95,8 @@ python server.py
 - **Token throughput** — decode tok/s from per-token ITL samples; prompt tokens
   are batched at completion, so big prefills (④) appear as labeled spikes
 - **Latency** — windowed averages of TTFT / ITL / E2E from histogram deltas
+  (per request only — the gaps *between* requests, e.g. client-side tool
+  execution, show up as ⑤ idle, not in these numbers)
 - **Bubble strip ①–⑥** — live status with the measured reason
 - **How it works card** — what the scheduler is doing right now: high-level in
   live mode (refreshed every poll), the deep step-by-step walkthrough in
@@ -181,8 +187,10 @@ step by step as the transport plays. The narration is deliberately
 **source-level** (verified against SGLang v0.5.x): what `event_loop_normal()`
 does in `scheduler.py` when the engine is idle, how `get_next_batch_to_run()`
 admits from the `waiting_queue` under the slot cap and the KV gate, why a
-prefill chunk *shares the forward pass* with running decodes
-(`running_batch.merge_batch()` in `schedule_batch.py`), why the prompt-token
+prefill pass preempts the decode batch — a pass is prefill *or* decode
+(prefill first, with `enable_mixed_chunk` off on the reference engine —
+mixed passes exist in SGLang but this engine doesn't use them), why the
+prompt-token
 spike lands at completion, where finished KV actually goes
 (`release_kv_cache` → radix cache), and what `check_decode_mem()` /
 `retract_decode()` do when the pool can't cover the next decode step — each
@@ -231,7 +239,7 @@ Prometheus metric names. To remap them for another engine:
 3. `python server.py --engine http://… --metrics metrics.myengine.json`
 
 The full list of logical signals and what each drives is in
-[`book/09-portability.md`](book/09-portability.md).
+[`book/13-portability.md`](book/13-portability.md).
 
 ## HTTP API (if you'd rather build your own UI)
 

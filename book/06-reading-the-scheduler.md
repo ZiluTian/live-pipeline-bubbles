@@ -1,12 +1,14 @@
-# 02 · What the engine actually tells us
+# 06 · Reading the scheduler
 
-This is the most important chapter. Almost every bug in this project traced back
-to a wrong assumption about what a metric *means*. Before we design the monitor,
-we interrogate the engine.
+Part I told you what the scheduler does: passes, pools, queues, gates,
+retractions. This chapter is the window: the engine's own telemetry, and what
+each signal actually says. Almost every bug in this project traced back to a
+wrong assumption about what a metric *means* — so before any monitor is
+designed, the engine gets interrogated.
 
 Our reference engine is **SGLang** (the model being served was
 `RadixArk/Qwen3.8-27B`, `TP=2`). The ideas transfer; the exact metric names are
-SGLang's (Chapter 9 shows how to remap them).
+SGLang's (Chapter 13 shows how to remap them).
 
 ## Prometheus text, three kinds of series
 
@@ -60,6 +62,32 @@ inter_token_latency_seconds   # ITL — one sample PER GENERATED TOKEN  (key!)
 queue_time_seconds            # time spent queued
 ```
 
+## From decision to gauge
+
+The machinery of Chapters 2–5 leaves a precise map: every scheduling decision
+has an observable, and each one is a different *kind* of series. This is the
+contract the rest of the book implements:
+
+| scheduling event (Part I) | what moves | how to read it |
+|---|---|---|
+| admission (a request joins the running batch) | `num_running_reqs` up, `num_queue_reqs` down | gauges, latest value |
+| waiting (①) | `num_queue_reqs > 0` | gauge |
+| KV gate (②) | `kv_available_tokens` vs the engine's chunk size | gauge vs config |
+| retraction | `num_retracted_reqs` ticks | gauge tick (delta) |
+| decode work in a pass | `inter_token_latency_seconds_count` | counter delta = decode tok/s |
+| prefill work | `prompt_tokens_total` | counter, **batched at completion** (④) |
+| cache reuse | `cached_tokens_total`, `cache_hit_rate` | counter delta / gauge |
+| cache eviction | `evicted_tokens_total` | counter delta |
+| idle (⑤) | `scheduler_idle_seconds_total` | counter of time |
+| per-request latency | `time_to_first_token` / `inter_token_latency` / `e2e_request_latency` | histograms, Δsum/Δcount |
+
+Notice the shape of the rows: the *states* of the scheduler (running, queued,
+free, cached) are gauges you can read directly; the *events* (a prefill, a
+completion, a retraction) only show up as **deltas of counters**, and some of
+those counters tick on the engine's own accounting schedule — the
+completion-batched prompt counter being the famous one (Trap 1 below). A
+monitor that ignores that distinction is a dashboard that shows garbage.
+
 ## The traps we had to learn the hard way
 
 ### Trap 1: `inter_token_latency` is the heartbeat
@@ -76,7 +104,7 @@ continuous rate you get a spiky mess that looks like a bug but isn't. The monito
 therefore shows prompt tokens as **labeled spikes** (big-prefill ④), not a line.
 
 *(We verified all of this empirically with a small counter-timing probe — see
-Chapter 10. Don't trust the metric name; time it.)*
+Chapter 14. Don't trust the metric name; time it.)*
 
 ### Trap 2: tensor-parallel ranks duplicate every series
 
@@ -102,14 +130,14 @@ strip rank labels  ->  if the series now has a canonical label group, SUM within
 rank-duplicate groups -> MAX (they're the same value)
 ```
 
-Chapter 5 has the exact code.
+Chapter 9 has the exact code.
 
 ### Trap 4: `le=` values are quoted, and `+Inf` is a string
 
 Histogram bucket edges are emitted as `le="0.1"`, `le="1.0"`, `le="+Inf"` —
 **quoted**. A naive `float(label_value)` fails on `"+Inf"` (and on the quotes).
 We strip quotes and map `+Inf` → `float('inf')`. (This was a real crash; see
-Chapter 10.)
+Chapter 14.)
 
 ### Trap 5: counters reset
 
@@ -119,7 +147,7 @@ and report `null` (the UI shows `—`) instead of a bogus negative rate.
 
 ### Trap 6: `token_usage` is not occupancy
 
-Repeating Chapter 1 because it matters: `token_usage = active / total`, and it
+Repeating Chapter 3 because it matters: `token_usage = active / total`, and it
 **excludes** the radix cache. Pool *occupancy* is `(active + evictable) / total`.
 We compute both, and the UI shows occupancy (the number that matches the ② gate).
 
@@ -131,7 +159,7 @@ The metrics are engine-level aggregates. You cannot ask "what is request #42
 doing right now, and when did it start?"
 
 So to get a *named* request to follow (the per-request layer of the dashboard), we
-**inject our own** small synthetic requests and time them ourselves (Chapter 7).
+**inject our own** small synthetic requests and time them ourselves (Chapter 11).
 It's the only way to get per-request TTFT/ITL/E2E from this engine, and it's why
 the probe table is labeled "synthetic requests sent by this server."
 

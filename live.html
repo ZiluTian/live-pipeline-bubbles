@@ -95,7 +95,7 @@
 <div class="panel">
   <div class="panel-head">
     <h2>Bubble status · live</h2>
-    <span class="hint">③ is inferred from rates (the engine does not expose per-pass budgets); everything else is measured.</span>
+    <span class="hint">③ is inferred from rates (the engine does not expose per-pass budgets) · ③ and ④ can be lit together for one window: ③ reads the <i>preceding</i> ~10 s, ④ the delta in <i>this</i> window</span>
   </div>
   <div class="bubble-strip" id="bubbleStrip">
     <div class="bubble" data-b="1"><div class="top"><span class="n">①</span><span class="t">queue / slots</span></div><div class="s" data-s>…</div></div>
@@ -151,7 +151,7 @@
 <div class="panel">
   <div class="panel-head">
     <h2>Latency · per-window averages</h2>
-    <span class="hint">TTFT / ITL / E2E averaged over the last polling window (histogram deltas) · nulls = no completions in window</span>
+    <span class="hint">TTFT / ITL / E2E averaged over the last polling window (histogram deltas) · per request only — the gaps <i>between</i> requests (client-side work, e.g. running a tool) are not in these numbers; they show up as ⑤ idle · nulls = no completions in window</span>
   </div>
   <div class="canvas-wrap"><canvas id="pLat"></canvas></div>
   <div class="legend">
@@ -164,7 +164,7 @@
 <div class="panel">
   <div class="panel-head">
     <h2>Probe requests</h2>
-    <span class="hint">synthetic requests sent by this server (≤ 256 output tokens each) — the engine’s only per-request telemetry comes from requests you inject</span>
+    <span class="hint">synthetic requests this monitor injects (≤ 256 output tokens each) · <b>+ probe</b> — one small request you can follow through queue → prefill → decode · <b>burst ×4</b> — four at once: fills all running slots, so a queue (①) can form · <b>long probe</b> — one ~1.6k-token prompt: makes the ④ big-prefill spike</span>
   </div>
   <table id="probeTable">
     <thead><tr>

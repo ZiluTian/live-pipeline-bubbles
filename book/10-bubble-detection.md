@@ -1,6 +1,7 @@
-# 06 · Bubble detection
+# 10 · Bubble detection
 
-Bubbles are the point of the monitor (Chapter 1). This chapter pins down the
+Bubbles are the point of the monitor (Chapter 2 names them as statements
+about pass composition). This chapter pins down the
 exact rules, where the thresholds come from, and why one of the six is
 deliberately an inference.
 
@@ -80,7 +81,7 @@ Early versions of the gate had an OR-clause on the `token_usage` gauge
 (`usage >= 0.98 or kvAvail < chunk`). It was removed, because `token_usage`
 only counts *active* tokens — with a fat radix cache the pool can be 97%
 occupied while `token_usage` reads 0.40, and the OR clause made the gate flicker
-on the wrong axis (Chapter 10, pitfall 5). The gate has exactly one
+on the wrong axis (Chapter 14, pitfall 5). The gate has exactly one
 definition: *can the next prefill chunk fit?* That's `free ≥ chunk`, measured.
 
 ### Why ③ is inferred, and exactly how
@@ -109,7 +110,23 @@ The rule encodes that with three guards:
 
 The flag is stamped `b3` on the point and the UI labels it "(inferred)"
 permanently. That label is not decoration; it's the honesty contract of
-Chapter 3.
+Chapter 7.
+
+**Why ③ and ④ can be lit at the same time.** Because ③'s window *excludes*
+the current point, the two flags answer different questions: ③ is a
+statement about the *preceding* ~10 s ("no prefill work has been observed up
+to now"), ④ about *this* window ("a big prompt delta landed here"). The
+completion-batched counter makes the co-lit moment the *expected* one: a big
+delta can only land at completion time, and at that moment the preceding ten
+seconds were, by construction, quiet on the prompt counter. The typical
+pattern is ③ burning for ~10 s, then one window with **both** ③ and ④ lit at
+the completion, then ③ off for a while (the spike now sits inside its
+lookback) and ④ off (it was a delta, not a level). At most one 0.5 s window
+is "both" — consecutive, not simultaneous — and the co-lit frame is exactly
+the evidence the inference was waiting for. The same counter semantics also
+mean ③ can be lit while a long prefill is still *in progress* (an unfinished
+chunked prefill ticks no counter until it completes), which is why ③ stays
+"inferred" and the measured ④ is its complement.
 
 ## Where the thresholds come from
 

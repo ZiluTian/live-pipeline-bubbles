@@ -1,6 +1,6 @@
-# 03 · Design decisions
+# 07 · Design decisions
 
-Chapter 2 told us *what* the engine says. This chapter is *why* the monitor is
+Chapter 6 told us *what* the engine says. This chapter is *why* the monitor is
 shaped the way it is. Each decision has a cost; the point is that the costs were
 chosen deliberately.
 
@@ -32,8 +32,8 @@ Why?
   tree makes that harder.
 - **Portability.** No Python-version pinning beyond "3.x", no native builds.
 
-The cost is that we hand-roll Prometheus parsing (Chapter 5) and HTTP serving
-(Chapter 4). That's fine at this scale — the `/metrics` format is simple and stable.
+The cost is that we hand-roll Prometheus parsing (Chapter 9) and HTTP serving
+(Chapter 8). That's fine at this scale — the `/metrics` format is simple and stable.
 
 ## Decision 3: `ThreadingHTTPServer`, not asyncio
 
@@ -57,7 +57,7 @@ This monitor refuses to blur two kinds of data:
   - **Bubble ③** (prefill-starved): the engine has no per-pass token budget, so we
     *infer* it from "decode dominant ~10 s with zero prompt tokens."
   - **Probe requests**: synthetic traffic *we* inject, because the engine exposes
-    no per-request state (Chapter 2, Trap: the per-request gap).
+    no per-request state (Chapter 6, Trap: the per-request gap).
 
 The UI labels both. ③'s chip literally says "(inferred)"; the probe table says
 "synthetic requests sent by this server." We think this honesty matters more than
@@ -91,7 +91,7 @@ and a probe API, which `file://` can't give it.)
 ## Decision 7: portability is a first-class contract
 
 We did not want a SGLang-only toy. So the monitor depends on a **logical-signal
-contract** (Chapter 9), not on SGLang's metric names:
+contract** (Chapter 13), not on SGLang's metric names:
 
 - The dashboard reads *logical* names (`running`, `kvAvail`, `decodeRate`, …).
 - A config table maps logical → actual metric name, defaulting to SGLang.

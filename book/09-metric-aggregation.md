@@ -1,6 +1,6 @@
-# 05 · Metric aggregation
+# 09 · Metric aggregation
 
-Chapter 2 defined *what* each signal means. This chapter is the machinery that
+Chapter 6 defined *what* each signal means. This chapter is the machinery that
 turns raw Prometheus text into one engine-level point per poll: parse, fold the
 labels, and convert counters into window rates. All of it is a few pure
 functions around `LiveMonitor._poll()` — no state beyond the previous sample.
@@ -113,7 +113,7 @@ given `le` across the label split, then sort with `+Inf` last:
 pts = sorted(arr.items(), key=lambda p: (p[0] == float('inf'), p[0]))
 ```
 
-The monitor's current panels use `_count`/`_sum` (Chapter 5's rates); the
+The monitor's current panels use `_count`/`_sum` (Chapter 9's rates); the
 bucket arrays are kept on the point so quantile estimates (p50/p95 of TTFT,
 say) are a one-function change away.
 
@@ -145,7 +145,7 @@ def G(logical):
     return g.get(LOGICAL[logical][0])
 ```
 
-This is the whole portability mechanism (Chapter 9): a different engine is a
+This is the whole portability mechanism (Chapter 13): a different engine is a
 different *table*, not a different *program*. It also means that when SGLang
 renames a metric in a release, the fix is one line in one dict.
 
@@ -186,7 +186,7 @@ Notes on the choices:
   window is 3 s and the rate stays correct.
 - **Negative counter deltas become `null`, not negative rates.** A counter
   going backwards means the engine (re)started; the window has no data, and the
-  UI shows `—`. (Chapter 10, pitfall 9.)
+  UI shows `—`. (Chapter 14, pitfall 9.)
 - **`hist_avg` guards `count > 0`**: Δsum/Δcount is undefined when no events
   were observed in the window — and that happens a lot for ITL while the
   engine is idle.
@@ -198,7 +198,7 @@ And the two rates that carry the dashboard:
 'promptTokRate': rate('promptTok'), # batched at completion — spikes are real
 ```
 
-`decodeRate` is the engine's heartbeat (Chapter 2, Trap 1): every generated
+`decodeRate` is the engine's heartbeat (Chapter 6, Trap 1): every generated
 token across every request adds exactly one `inter_token_latency` sample, so
 its per-second delta *is* decode tokens/second. `promptTokRate` keeps the same
 math even though its signal is spiky — because the spikiness is the data: a
