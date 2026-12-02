@@ -191,10 +191,12 @@ whole point of a teaching tool that must not lie.
 The walkthrough is a **default feature of the replay page, not an add-on**:
 `stepOpen` starts out `true`, so as soon as the trace is ingested — and the
 replay is playing, which is also the default — the card is on and narrating
-the first step. The "how it works" button in the transport *toggles* it:
-hide the card when you just want to watch the panels, click it to bring the
-narration back. The default is harmless on `/live`: a live snapshot has no
-`replay` object, so `steps` stays empty and the card never shows there.
+the first step. Close it with the card's ✕ when you just want to watch the
+panels; while the card is closed, a "how it works" button appears in the
+transport as the way back (it is hidden entirely while the card is on, so
+the default view carries no toggle for a default feature). The default is
+harmless on `/live`: a live snapshot has no `replay` object, so `steps`
+stays empty and the card never shows there.
 
 - **The card** sits below the transport: `step N / M` with the recorded time
   span, a kind chip, a one-line title ("Concurrent arrival — 2 requests",

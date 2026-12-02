@@ -167,8 +167,9 @@ Replay doubles as a teaching tool, and the walkthrough is a **default
 feature** of the replay page: as soon as the trace is loaded, the server's
 detected scheduling story (arrivals, queueing, admissions, completions,
 retractions, steady decode, idle stretches — each with its measured stats)
-is narrated **step by step** while the transport plays. The **"how it
-works"** button in the transport toggles the card off (or back on):
+is narrated **step by step** while the transport plays. Close the card with
+its ✕ when you just want to watch the panels — a **"how it works"** button
+then appears in the transport to bring the narration back:
 
 - a **step card** above the blurb narrates the current step ("Concurrent
   arrival — 2 requests", "Steady-state decode · 265 tok/s", "Completion — 1

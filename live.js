@@ -495,9 +495,11 @@ function wireTransport() {
 /* ---------------- guided walkthrough (replay) ---------------- */
 
 let steps = [];        // from the snapshot's replay.steps (server-detected)
-let stepOpen = true;   // the walkthrough is on by default in replay; the
-                       // "how it works" button toggles it (harmless in live:
-                       // there are no steps and the replay branch never runs)
+let stepOpen = true;   // the walkthrough is on by default in replay; the card's
+                       // ✕ closes it, and the "how it works" button in the
+                       // transport (shown only while the card is closed)
+                       // brings it back. Harmless in live: there are no steps
+                       // and the replay branch never runs
 let stepIdx = -1;
 let dotsFor = -1;      // steps.length when the scrubber dots were last drawn
 
@@ -605,13 +607,16 @@ function renderStepCard() {
   if (!stepOpen || !steps.length) {
     card.hidden = true;
     clearHl();
+    // card closed -> offer the way back (only meaningful in replay)
+    $('#btnWalk').hidden = !(mode === 'replay' && steps.length);
     $('#btnWalk').classList.remove('on');
     return;
   }
   const s = steps[stepIdx];
   if (!s) { card.hidden = true; return; }
   card.hidden = false;
-  $('#btnWalk').classList.add('on');
+  $('#btnWalk').hidden = true;   // the card is on -> no toggle needed
+  $('#btnWalk').classList.remove('on');
   $('#stepCount').textContent = `step ${stepIdx + 1} / ${steps.length} · ${fmtClock(s.start)}–${fmtClock(s.end)}`;
   const [title, body] = narrate(s);
   $('#stepTitle').textContent = title;
@@ -639,8 +644,8 @@ function renderStepDots() {
 function wireWalkthrough() {
   $('#btnWalk').addEventListener('click', () => {
     if (mode !== 'replay' || !steps.length) return;
-    stepOpen = !stepOpen;
-    if (stepOpen) stepIdx = Math.max(0, stepForTs(rep && rep.ts));
+    stepOpen = true;   // the button only shows while the card is closed
+    stepIdx = Math.max(0, stepForTs(rep && rep.ts));
     renderStepCard();
   });
   $('#stepClose').addEventListener('click', () => { stepOpen = false; renderStepCard(); });
