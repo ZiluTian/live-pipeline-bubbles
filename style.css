@@ -70,8 +70,15 @@ h1 .tag {
   max-width: 1080px;
 }
 
+.transport-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 14px;
+}
 .transport {
   display: flex;
+  flex: 1;
   gap: 10px;
   align-items: center;
   flex-wrap: wrap;
@@ -79,7 +86,6 @@ h1 .tag {
   border: 1px solid #3a2b5e;
   border-radius: 12px;
   padding: 10px 14px;
-  margin: 10px 0 14px;
 }
 .transport button {
   background: #1a2234;
@@ -94,6 +100,20 @@ h1 .tag {
 .transport button:hover { background: #232e47; }
 .transport button.primary { background: #7c3aed; border-color: #7c3aed; color: #fff; min-width: 62px; }
 .transport button.primary:hover { background: #8b5cf6; }
+/* "how it works" button — sits next to the transport in replay, alone on
+ * /live where the transport bar is hidden */
+#btnWalk {
+  background: #1a2234;
+  color: #cbd5e1;
+  border: 1px solid #2a3550;
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  font-family: ui-monospace, monospace;
+  white-space: nowrap;
+}
+#btnWalk:hover { background: #232e47; }
 .speeds { display: flex; gap: 4px; }
 .speeds button { padding: 5px 9px; font-size: 12px; }
 .speeds button.on { background: #2563eb; border-color: #2563eb; color: #fff; }

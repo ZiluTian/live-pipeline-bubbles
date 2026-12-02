@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Live Pipeline Bubbles — live engine monitor</title>
+<title>Pipeline Bubbles — live engine monitor</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="style.css">
 <style>
@@ -43,7 +43,7 @@
 
 <header>
   <div>
-    <h1>Live pipeline bubbles <span class="tag" id="modeTag">real engine · /metrics @ 2 Hz</span></h1>
+    <h1>Pipeline Bubbles <span class="tag" id="modeTag">real engine · /metrics @ 2 Hz</span></h1>
     <p class="engine" id="engineLabel">connecting…</p>
   </div>
   <div class="controls">
@@ -57,6 +57,7 @@
   </div>
 </header>
 
+<div class="transport-row">
 <div class="transport" id="transport" hidden>
   <button id="btnPlay" class="primary" title="play / pause">⏸</button>
   <button id="btnBack" title="back 60 s">« 60s</button>
@@ -70,7 +71,8 @@
   </span>
   <div class="scrub" id="scrub" title="drag to seek"><div class="scrub-fill" id="scrubFill"></div></div>
   <span class="ctrl" id="repTime">—</span>
-  <button id="btnWalk" hidden title="guided walkthrough: what the scheduler is doing, step by step">how it works</button>
+</div>
+<button id="btnWalk" hidden title="guided walkthrough: what the scheduler is doing, step by step">how it works</button>
 </div>
 
 <div class="panel step-card" id="stepCard" hidden>

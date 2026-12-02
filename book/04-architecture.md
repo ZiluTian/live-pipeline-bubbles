@@ -33,6 +33,8 @@ LiveMonitor
  └── serving
       ├── snapshot(mode)           the JSON the browser consumes (live or replay half;
                                    replay adds replay state & steps)
+      ├── live_step()              the current scheduling situation for the live narration
+                                   card: last two points judged by the replay detector’s event rules
       └── make_handler()           ThreadingHTTPServer handler: /live + /replay (+ / picker),
                                    /api/snapshot?mode=..., probes (live half), /api/replay (replay half)
 ```
@@ -214,24 +216,34 @@ effect is the `record` field in the snapshot, which the UI turns into a
    fillers; stretches with running and queue both zero for ≥ 3 s become
    *idle* steps. Each step is `{kind, start, end, stats}` — timestamps plus
    plain aggregates over its window (n arrived, peak queue, average rate,
-   prompt-token jump). It never reads the trace's text, so a step is always a
+   prompt-token jump, and the KV/cache evidence the narration cites:
+   occupancy at the step's end, free tokens, cache-hit rate, windowed ITL).
+   It never reads the trace's text, so a step is always a
    restatement of numbers the panels already show; blips are dropped and a
-   busy trace caps at 60 steps, beats first.
+   busy trace caps at 60 steps, beats first. The same event rules — in a
+   single-step form over the last two ingested points — drive `live_step()`,
+   which reports what the live scheduler is doing *right now* for the live
+   half's narration card.
 
 The snapshot in replay mode is the same shape as live: `now` is the point at
 the cursor, `history` is the 2 min *before* the cursor, `bubbles` are recomputed
 from that point, and a `replay` object carries `playing / speed / pos_frac /
-ts` for the transport plus the `steps` list for the walkthrough. What changes
+ts` for the transport plus the `steps` list for the walkthrough. Symmetrically,
+the live snapshot carries `live_step` — the current situation from
+`live_step()` above. What changes
 in the UI (Chapter 8): the wall clock becomes the recorded clock, the probe
-layer is disabled, and the probe buttons are replaced by the transport bar.
+layer is disabled, the probe buttons are replaced by the transport bar, and the
+walkthrough card gets the step-by-step, source-level narration — while on
+`/live` the same card narrates `live_step` at a high level, refreshed every
+poll.
 
 **One process, both modes.** The two halves are independent state machines that
 can coexist: `--replay TRACE` no longer replaces the live half, it *adds* one
 (`--no-engine` is what disables the live half for a replay-only server). The
 routing that makes this visible:
 
-- `GET /live` — the live dashboard (probes, no transport);
-- `GET /replay` — the same page, transport + walkthrough, no probes;
+- `GET /live` — the live dashboard (probes, no transport, high-level card);
+- `GET /replay` — the same page, transport + deep walkthrough, no probes;
 - `GET /` — a tiny picker when both halves run; a 302 to the only half
   otherwise (so a replay-only laptop server just works);
 - `GET /api/snapshot?mode=live|replay` — the `?mode` parameter selects the

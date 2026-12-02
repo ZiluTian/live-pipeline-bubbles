@@ -1,4 +1,4 @@
-# Live Pipeline Bubbles
+# Pipeline Bubbles
 
 A **live monitor** for a running LLM inference engine. It watches the real,
 in-flight requests of the scheduler — not a simulation — and shows where work
@@ -16,8 +16,10 @@ synthetic **probe** requests let you follow a *named* request through
   it later with no engine at all: one process can run **both modes at once**
   (`--replay trace.jsonl` adds `/replay` next to `/live`; `/` picks between
   them). The trace is fed through the *same* pipeline at its recorded
-  timestamps, with a transport (play/pause, ±60 s, 1×–64×, scrub) and a
-  step-by-step "how it works" walkthrough of the scheduler.
+  timestamps, with a transport (play/pause, ±60 s, 1×–64×, scrub). Both pages
+  open with a "how it works" card: replay narrates the scheduler's story step
+  by step at source-code depth; live narrates the current situation as it
+  happens.
 - **Honest** — everything is measured from the engine except bubble ③, which is
   inferred and labeled as such on the page.
 
@@ -90,6 +92,9 @@ python server.py
   are batched at completion, so big prefills (④) appear as labeled spikes
 - **Latency** — windowed averages of TTFT / ITL / E2E from histogram deltas
 - **Bubble strip ①–⑥** — live status with the measured reason
+- **How it works card** — what the scheduler is doing right now: high-level in
+  live mode (refreshed every poll), the deep step-by-step walkthrough in
+  replay (see [Walkthrough](#walkthrough-how-the-scheduler-works))
 - **Probe requests** — the per-request layer (see below)
 
 ### The six bubbles
@@ -150,8 +155,9 @@ except that probes fired *during* a recording show up in a later replay only as
 their effect on the gauges (running spiking, prompt/decode rate), not as named
 rows.
 
-`traces/sample.jsonl` is a ~45 s capture against a real engine (engine address
-scrubbed) so you can try replay immediately:
+`traces/sample.jsonl` is a ~4-minute capture of a busy real engine (the full
+recorded session, decimated to ~0.8 Hz; engine address scrubbed) so you can try
+replay immediately:
 
 ```bash
 python server.py --replay traces/sample.jsonl --no-engine
@@ -161,31 +167,53 @@ python server.py --replay traces/sample.jsonl --no-engine
 > Traces may contain your engine address and model name. `traces/*` is
 > git-ignored by default, except the scrubbed sample.
 
-### Walkthrough: how the scheduler works (replay only)
+### Walkthrough: how the scheduler works
 
-Replay doubles as a teaching tool, and the walkthrough is a **default
-feature** of the replay page: as soon as the trace is loaded, the server's
-detected scheduling story (arrivals, queueing, admissions, completions,
-retractions, steady decode, idle stretches — each with its measured stats)
-is narrated **step by step** while the transport plays. Close the card with
-its ✕ when you just want to watch the panels — a **"how it works"** button
-then appears in the transport to bring the narration back:
+The **"how it works" card is a default feature of both pages** — open on load,
+narrating what the scheduler is doing with numbers from the gauges, not from
+the prose. Replay walks the recorded timeline; live narrates the *current*
+situation, refreshed on every 0.5 s poll.
+
+**Replay — the deep telling.** The server detects the scheduling story
+(arrivals, queueing, admissions, completions, retractions, steady decode,
+idle stretches — each with its measured stats) and the card narrates each beat
+step by step as the transport plays. The narration is deliberately
+**source-level** (verified against SGLang v0.5.x): what `event_loop_normal()`
+does in `scheduler.py` when the engine is idle, how `get_next_batch_to_run()`
+admits from the `waiting_queue` under the slot cap and the KV gate, why a
+prefill chunk *shares the forward pass* with running decodes
+(`running_batch.merge_batch()` in `schedule_batch.py`), why the prompt-token
+spike lands at completion, where finished KV actually goes
+(`release_kv_cache` → radix cache), and what `check_decode_mem()` /
+`retract_decode()` do when the pool can't cover the next decode step — each
+beat cites the trace's own gauges (KV occupancy vs budget, chunk size,
+cache-hit rate, windowed ITL, retraction delta, …).
 
 - a **step card** above the blurb narrates the current step ("Concurrent
-  arrival — 2 requests", "Steady-state decode · 265 tok/s", "Completion — 1
-  request", …) with the numbers from the trace, not from the prose;
+  arrival — 2 requests", "Steady-state decode — ~265 tok/s (2 streams)",
+  "Completion — 1 request finished", …) with the numbers from the trace;
 - the relevant **bubbles and panel highlight** as the story moves (arrival →
   ①②, completion → ④②, decode → ⑥, …);
 - the scrubber gets one **dot per step** — click a dot to jump to it; `«` / `»`
   step backward/forward; **auto-play** keeps 1× playing and the card follows
   the cursor on its own.
 
+Close the card with its ✕ when you just want to watch the panels — a
+**"how it works"** button next to the transport brings the narration back.
+
 The detector is deliberately conservative — a step is only emitted when the
 recorded gauges actually say so (running 0→k, running down with/without
 `num_retracted_reqs` up, queue 0→n, …), so it stays honest on both a clean
 burst capture and a busy shared engine (the beat list caps at 60 steps,
-prioritizing the story beats over filler). Live mode has no walkthrough: it
-has no recorded timeline to walk through.
+prioritizing the story beats over filler).
+
+**Live — the high-level telling.** The same card, one situation at a time.
+The server judges the last two ingested points with the same event rules the
+replay detector uses (running 0→k = arrival, running up = admission, running
+down + retraction tick = retraction, running down = completion, queue 0→n =
+queued; otherwise the dominant standing bubble: idle, KV gate, big prefill,
+steady decode) and the card narrates it in a couple of sentences — high-level
+because it updates twice a second, while the deep telling lives in replay.
 
 ## Portability
 
@@ -232,6 +260,6 @@ live.js              the four live canvas panels + chips + bubble strip + probe 
 style.css            dark theme
 assets/demo.gif      the demo capture embedded above (engine label masked)
 metrics.example.json template metric-name mapping (SGLang defaults)
-traces/sample.jsonl  ~45 s recorded trace (engine address scrubbed) — try --replay on it
+traces/sample.jsonl  ~4 min recorded trace (engine address scrubbed) — try --replay on it
 book/                the design & implementation book
 ```

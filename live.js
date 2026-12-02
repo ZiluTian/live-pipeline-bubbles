@@ -1,6 +1,6 @@
 'use strict';
 /*
- * live.js — dashboard for the live pipeline-bubble monitor (server.py).
+ * live.js — dashboard for the Pipeline Bubbles monitor (server.py).
  * Polls /api/snapshot?mode=<page mode> every 500 ms; draws four panels over
  * the last 2 min: requests in flight · KV cache · token throughput · latency.
  * The server can run both halves at once: /live polls the engine, /replay
@@ -25,6 +25,7 @@ let tailId = null;
 let mode = 'live';      // 'live' | 'replay' (from the snapshot)
 let rep = null;         // latest replay state {playing, speed, pos_frac, ts, ...}
 let scrubbing = false;  // suppress scrub-fill updates while the user drags
+let liveStep = null;    // live half: what's happening right now (snapshot.live_step)
 
 // One dashboard, two URLs: /live polls the engine, /replay drives the trace.
 // The server can run both halves at once; the page path picks the half.
@@ -427,7 +428,7 @@ function updateModeChrome(s) {
     ? 'Offline <b>replay</b> of a recorded trace — the exact same pipeline ' +
       '(parse → aggregate → bubble flags) over the raw /metrics dumps captured at recording time. ' +
       'Probes are disabled (a trace has no engine to talk to); use the transport to scrub the session.'
-    : 'Live view of a <b>SGLang scheduler</b>. Engine-level gauges arrive every 0.5&nbsp;s; the “probe” buttons send small synthetic requests so you can follow a <i>named</i> request through queue&nbsp;→&nbsp;prefill&nbsp;→&nbsp;decode in real time.';
+    : 'Live view of a <b>SGLang scheduler</b>. Engine-level gauges arrive every 0.5&nbsp;s; the “probe” buttons send small synthetic requests so you can follow a <i>named</i> request through queue&nbsp;→&nbsp;prefill&nbsp;→&nbsp;decode in real time. The <b>how it works</b> card narrates what the scheduler is doing right now.';
   $('#srcNote').innerHTML = isRep
     ? 'Replayed trace: raw <code>sglang:*</code> dumps recorded from <span id="srcHost">…</span>, fed through the live pipeline at their recorded timestamps.'
     : 'Source: SGLang <code>sglang:*</code> gauges from <span id="srcHost">…</span>/metrics (0.5 s poll, read-only).';
@@ -495,11 +496,11 @@ function wireTransport() {
 /* ---------------- guided walkthrough (replay) ---------------- */
 
 let steps = [];        // from the snapshot's replay.steps (server-detected)
-let stepOpen = true;   // the walkthrough is on by default in replay; the card's
-                       // ✕ closes it, and the "how it works" button in the
-                       // transport (shown only while the card is closed)
-                       // brings it back. Harmless in live: there are no steps
-                       // and the replay branch never runs
+let stepOpen = true;   // the "how it works" card is on by default in BOTH modes:
+                        // in replay it walks the detected steps; on /live it
+                        // narrates the current situation (snapshot.live_step).
+                        // The close button hides the card and the "how it works"
+                        // button (shown only while the card is closed) brings it back.
 let stepIdx = -1;
 let dotsFor = -1;      // steps.length when the scrubber dots were last drawn
 
@@ -511,6 +512,9 @@ const KIND_INFO = {
   decode:     { label: 'decode',     bubbles: [6],    panel: 'pTok' },
   completion: { label: 'completion', bubbles: [4, 2], panel: 'pTok' },
   retraction: { label: 'retraction', bubbles: [2],    panel: 'pReq' },
+  // live-card-only kinds (no recorded timeline behind them):
+  prefill:    { label: 'big prefill ④', bubbles: [4],  panel: 'pTok' },
+  kvgate:     { label: 'KV gate ②',  bubbles: [2],    panel: 'pKV'  },
 };
 
 function narrate(s) {
@@ -571,6 +575,135 @@ function narrate(s) {
         `prefill chunk (watch ②). Their KV is evicted to the cache, not discarded; they re-enter as prefill on a later ` +
         `pass. Retraction is the engine's admission control under memory pressure: it prefers to delay a running stream ` +
         `rather than stall a new one.`];
+    case 'prefill':
+      return [`Big prefill in progress (④)`,
+        `<b>${st.tok > 0 ? '+' + fmt(st.tok) + ' prompt tokens' : 'A long prompt is being prefilled'}</b> in the last window: ` +
+        `SGLang accounts prompt tokens in batches, so ④ lights on windowed spikes. The work happens over several forward ` +
+        `passes — chunks of ≤ ${fmt(chunk)} tokens that <i>share</i> each pass with the running decodes (the mixed pass), ` +
+        `which is why a big prefill shows up here without freezing the throughput panel.`];
+    case 'kvgate':
+      return [`KV gate closed (②)`,
+        `<b>Free KV tokens ${st.kvAvail != null ? fmt(st.kvAvail) : '—'} < one prefill chunk (${fmt(chunk)})</b>: no new prefill ` +
+        `can be admitted until completions or evictions free space. Watch the KV panel — the gate line is one chunk size, ` +
+        `and the grey band (evictable cache) is what the allocator can reclaim. Queue ① may grow while the gate is closed, ` +
+        `even with free slots.`];
+    default:
+      return [s.kind, ''];
+  }
+}
+
+/* Deep narration — replay walkthrough only. Same kinds as narrate(), but
+ * grounded in the actual SGLang source (verified against v0.5.x): scheduler.py
+ * (event_loop_normal, get_next_batch_to_run, _get_new_batch_prefill_raw,
+ * retraction), schedule_batch.py (check_decode_mem, retract_decode,
+ * merge_batch, release_req), schedule_policy.py (fcfs, add_one_req),
+ * radix_cache.py (match_prefix, evict) and mem_cache/common.py
+ * (release_kv_cache). The numbers all come from the trace's own gauges. */
+
+function narrateDeep(s) {
+  const i = serverInfo;
+  const chunk = i.chunk_prefill || 4096;
+  const slots = i.max_running || 4;
+  const spec = i.spec_draft || 0;
+  const pol = i.schedule_policy || 'fcfs';
+  const st = s.stats || {};
+  const pl = (x) => (x === 1 ? '' : 's');
+  const pct = (a, b) => (b ? fmt(a / b * 100) : '0');
+  switch (s.kind) {
+    case 'idle':
+      return ['The engine is idle — the loop is still spinning',
+        `<b>⑤:</b> <code>num_running_reqs = 0</code>, <code>num_queue_reqs = 0</code> for ${st.dur}s. In the source this is ` +
+        `<code>Scheduler.event_loop_normal</code> (<code>scheduler.py</code>): every iteration it still calls ` +
+        `<code>ingest_requests()</code> and <code>get_next_batch_to_run()</code>; with nothing to run the plan comes back ` +
+        `empty, <code>run_batch()</code> is skipped and <code>on_idle()</code> fires — that is what ticks ` +
+        `<code>scheduler_idle_seconds_total</code> (the idle fraction chip). The KV pool is <b>not</b> idle: ` +
+        `${fmt(st.occ)} of ${fmt(st.total)} tokens (${pct(st.occ, st.total)}%) still hold <b>evictable radix-cache ` +
+        `prefixes</b> from earlier conversations — <code>RadixCache</code> (<code>radix_cache.py</code>) keeps them in its ` +
+        `tree, ordered by the configured <code>eviction_strategy</code> and reclaimed LRU-first by <code>evict()</code> ` +
+        `(grey band in the KV panel). The next request's <code>match_prefix()</code> matches the longest cached prefix, ` +
+        `so only its uncached suffix gets prefilled — the cache-hit chip and <code>cached_tokens_total</code> count ` +
+        `exactly that.`];
+    case 'arrival':
+      return [`Concurrent arrival — ${st.n} request${pl(st.n)}`,
+        `Between two polls <code>num_running_reqs</code> jumped 0 → ${st.run}` +
+        (st.run === slots ? ` — <b>all ${slots} running slots filled at once</b>` : ` — ${st.run} of ${slots} running slots`) +
+        `. What happened in between, per pass: each request first lands in <code>Scheduler.waiting_queue</code> via ` +
+        `<code>_add_request_to_queue()</code>; with <code>schedule_policy = "${pol}"</code> on this engine, ` +
+        `<code>SchedulePolicy.calc_priority()</code> (<code>schedule_policy.py</code>) keeps arrival order; then ` +
+        `<code>get_next_batch_to_run()</code> → <code>_get_new_batch_prefill_raw()</code> (<code>scheduler.py</code>) pulls ` +
+        `the next requests off the queue, capped by <code>max_running_requests</code> (${slots} here: ` +
+        `<code>get_num_allocatable_reqs</code>) and by <code>chunked_prefill_size</code> (${fmt(chunk)} prompt tokens per ` +
+        `chunk). Each admitted prompt first runs <code>match_prefix()</code> (<code>radix_cache.py</code>)` +
+        (st.hit != null ? ` — cache hit rate ${pct(st.hit)}% at this point:` : ' —') +
+        ` cached tokens are reused, the rest is prefilled chunk by chunk while the KV gate ② stays open. The prefill batch ` +
+        `is then joined to any running decodes by <code>running_batch.merge_batch()</code> ` +
+        `(<code>schedule_batch.py</code>) — the <b>mixed pass</b>: prefill chunks and decode tokens share one forward pass. ` +
+        `In this window the prompt-token counter accounts <b>+${fmt(st.tok)}</b> prompt tokens` +
+        (st.tok >= 100 ? ' — the ④ spike you can see in the throughput panel' : '') + '.'];
+    case 'admission':
+      return [`Admission from the queue — running now ${st.run}/${slots}`,
+        `<code>num_running_reqs</code> grew <b>+${st.n}</b> (the queue held ${st.q} request${pl(st.q)} at the start of this step). ` +
+        `Admissions are <b>per forward pass</b>, not batched: when a completion frees a slot, the next pass's ` +
+        `<code>_get_new_batch_prefill_raw()</code> takes the next waiting request — arrival order under "${pol}" — and ` +
+        `<code>merge_batch()</code> appends it to the running batch in the <i>same</i> pass, so its prefill and the ongoing ` +
+        `decodes share that pass's compute. Two gates decide whether the queue actually drains: the ${slots}-request slot ` +
+        `cap (<code>max_running_requests</code>, a KV-budget sizing — not a hardware limit) and the KV gate ② — the request's ` +
+        `first prefill chunk must fit in the free tokens (<code>kv_available_tokens</code>, here ` +
+        `${st.kvAvail != null ? fmt(st.kvAvail) : '—'}). That is why ① can linger even with a free slot: free slot, ` +
+        `closed gate, nothing admitted.`];
+    case 'queued':
+      return [`Requests waiting — queue peak ${st.qmax} (①)`,
+        `Up to <b>${st.qmax} request${pl(st.qmax)}</b> sat in <code>Scheduler.waiting_queue</code> for ${st.dur}s ` +
+        `(${st.qstart} at the start of this step` +
+        (st.qavg != null ? `; average <code>queue_time</code> ≈ ${st.qavg}s from the ` : '') +
+        (st.qavg != null ? `<code>queue_time_seconds</code> histogram</code>)` : '') +
+        `. Every pass, <code>calc_priority()</code> re-sorts the queue ("${pol}" = arrival order here) and ` +
+        `<code>add_one_req()</code> (<code>schedule_policy.py</code>) tries to admit the head — blocked while the running ` +
+        `batch is at the ${slots}-request cap (<code>batch_is_full</code> / <code>get_num_allocatable_reqs</code>) or while ` +
+        `the KV gate ② is closed: free tokens &lt; one ${fmt(chunk)}-token prefill chunk, with the ` +
+        `<code>new_token_ratio</code> share of the pool reserved for the decodes' future tokens. ① is the queue seen from ` +
+        `the request side; the KV panel is the same gate seen from the memory side — read them together. Retracted ` +
+        `requests re-enter this same queue (<code>_add_request_to_queue(req, is_retracted=True)</code>).`];
+    case 'decode':
+      return [`Steady-state decode — ~${st.rate != null ? fmt(st.rate) : '…'} tok/s (${st.n} stream${pl(st.n)})`,
+        `~${st.n} stream${pl(st.n)} in flight for ${st.dur}s: ` +
+        (st.rate != null ? `${fmt(st.rate)} tok/s total` + (st.n ? ` ≈ ${fmt(st.rate / st.n)} per stream` : '') : 'decode in progress') +
+        (st.itl != null ? `, windowed average ITL ≈ ${st.itl} ms` : '') + `. Mechanically, each forward pass of the running ` +
+        `batch produces <b>one new token per stream</b> — the pass's wall time <i>is</i> the inter-token latency for every ` +
+        `stream in the batch (that is what the <code>inter_token_latency</code> histogram samples: one sample per token). ` +
+        `With speculative decoding this engine asks the draft model for ${spec} tokens per step and the verify pass keeps ` +
+        `the longest verified prefix — accepted drafts are extra tokens per pass at almost no extra cost. Before each pass, ` +
+        `<code>check_decode_mem()</code> (<code>schedule_batch.py</code>) asks the allocator whether the batch's next tokens ` +
+        `fit (<code>check_decode_capacity</code>); if not, the answer is a retraction — that has its own story beat. KV grows ` +
+        `by one token per stream per pass: occupancy is now ${pct(st.occ, st.total)}% of the pool` +
+        (st.kvAvail != null ? ` (${fmt(st.kvAvail)} tokens free)` : '') + ` — which is exactly why the ${slots}-slot cap is ` +
+        `a throughput-vs-latency trade, not a hardware limit.`];
+    case 'completion':
+      return [`Completion — ${st.n} request${pl(st.n)} finished`,
+        `<code>num_running_reqs</code> dropped by <b>${st.n}</b> and an <code>e2e_request_latency</code> sample just landed ` +
+        `(E2E chip). The window accounts <b>+${fmt(st.tok)} prompt tokens</b> on <code>prompt_tokens_total</code> — SGLang ` +
+        `batches prompt-token accounting at completion, so the ④ big-prefill spike lands at the <i>end</i> of a request's ` +
+        `life, not when its prefill started` + (st.gen ? `; +${st.gen} generation tokens on the way out` : '') + `. In the ` +
+        `source: EOS / max-tokens → the request finishes → <code>release_kv_cache(req, tree_cache, is_insert=True)</code> ` +
+        `(<code>mem_cache/common.py</code>) → <code>tree_cache.insert_req()</code> stashes the full sequence into the ` +
+        `<code>RadixCache</code>. The finished request's KV is therefore <b>not freed</b> — it becomes evictable cache ` +
+        `(grey band; occupancy now ${pct(st.occ, st.total)}% of the pool), so the next turn of that conversation is ` +
+        `mostly a <code>match_prefix()</code> hit. The freed slot is available on the very next pass; under "${pol}" the ` +
+        `next queued request (if any) is admitted there — that is the admission step you'll see next.`];
+    case 'retraction':
+      return [`KV pressure — ${st.n} request${pl(st.n)} retracted`,
+        `<code>num_running_reqs</code> dropped by ${st.n} while <code>num_retracted_reqs</code> ticked up ` +
+        `(Δ${st.retr} in this window) — this was <b>not</b> a completion. The sequence (<code>schedule_batch.py</code>): ` +
+        `before the decode pass, <code>check_decode_mem()</code> failed — the pool can't cover the batch's next tokens; ` +
+        `<code>retract_decode()</code> then orders the victims by <code>(len(output_ids), -len(origin_input_ids))</code> — ` +
+        `longest output first, because it frees the most KV — and calls <code>release_req(..., is_insert=False)</code>: ` +
+        `the retracted KV is <b>not stashed</b> into the radix tree (the space is needed instantly) and ` +
+        `<code>evict_from_tree_cache()</code> pre-evicts LRU cache entries to make room. The scheduler re-queues the victim ` +
+        `via <code>_add_request_to_queue(req, is_retracted=True)</code> (<code>scheduler.py</code>), so watch ①: it will ` +
+        `<b>re-prefill from scratch</b> on re-admission — only <i>other</i> requests' cache entries can hit, its own KV ` +
+        `was discarded — which is why a retraction often shows up a moment later as a ① tick plus a ④ prompt-token jump. ` +
+        `Retraction is admission control under memory pressure: SGLang prefers to delay running streams rather than stall ` +
+        `new prefill.`];
     default:
       return [s.kind, ''];
   }
@@ -604,21 +737,31 @@ function applyHl(s) {
 
 function renderStepCard() {
   const card = $('#stepCard');
-  if (!stepOpen || !steps.length) {
+  const s = mode === 'replay' ? (stepOpen ? steps[stepIdx] : null) : (stepOpen ? liveStep : null);
+  if (!s) {
     card.hidden = true;
     clearHl();
-    // card closed -> offer the way back (only meaningful in replay)
-    $('#btnWalk').hidden = !(mode === 'replay' && steps.length);
+    // card closed (or nothing to say yet) -> offer the way back
+    $('#btnWalk').hidden = !(mode === 'replay' ? steps.length : liveStep);
     $('#btnWalk').classList.remove('on');
     return;
   }
-  const s = steps[stepIdx];
-  if (!s) { card.hidden = true; return; }
   card.hidden = false;
   $('#btnWalk').hidden = true;   // the card is on -> no toggle needed
   $('#btnWalk').classList.remove('on');
-  $('#stepCount').textContent = `step ${stepIdx + 1} / ${steps.length} · ${fmtClock(s.start)}–${fmtClock(s.end)}`;
-  const [title, body] = narrate(s);
+  let title, body;
+  if (mode === 'replay') {
+    $('#stepCount').textContent = `step ${stepIdx + 1} / ${steps.length} · ${fmtClock(s.start)}–${fmtClock(s.end)}`;
+    [title, body] = narrateDeep(s);   // the deep, source-level telling
+  } else {
+    // live: no scrubber to follow, so hide the step transport and show the clock
+    $('#stepPrev').hidden = true;
+    $('#stepNext').hidden = true;
+    $('#stepAuto').parentElement.hidden = true;
+    const st = s.stats || {};
+    $('#stepCount').textContent = 'live · ' + (st.ts != null ? fmtClock(st.ts) : '');
+    [title, body] = narrate(s);       // the high-level telling
+  }
   $('#stepTitle').textContent = title;
   $('#stepBody').innerHTML = `<span class="k">${(KIND_INFO[s.kind] || {}).label || s.kind}</span>` + body;
   applyHl(s);
@@ -643,25 +786,27 @@ function renderStepDots() {
 
 function wireWalkthrough() {
   $('#btnWalk').addEventListener('click', () => {
-    if (mode !== 'replay' || !steps.length) return;
+    if (mode === 'replay' && !steps.length) return;
+    if (mode !== 'replay' && !liveStep) return;
     stepOpen = true;   // the button only shows while the card is closed
-    stepIdx = Math.max(0, stepForTs(rep && rep.ts));
+    if (mode === 'replay') stepIdx = Math.max(0, stepForTs(rep && rep.ts));
     renderStepCard();
   });
   $('#stepClose').addEventListener('click', () => { stepOpen = false; renderStepCard(); });
   $('#stepPrev').addEventListener('click', () => {
-    if (!steps.length) return;
+    if (mode !== 'replay' || !steps.length) return;   // live has no step list
     stepIdx = Math.max(0, stepIdx - 1);
     postReplay({ ts: steps[stepIdx].start });
     renderStepCard();
   });
   $('#stepNext').addEventListener('click', () => {
-    if (!steps.length) return;
+    if (mode !== 'replay' || !steps.length) return;
     stepIdx = Math.min(steps.length - 1, stepIdx + 1);
     postReplay({ ts: steps[stepIdx].start });
     renderStepCard();
   });
   $('#stepAuto').addEventListener('change', e => {
+    if (mode !== 'replay') return;
     if (e.target.checked) postReplay({ action: 'play', speed: 1 });
   });
 }
@@ -737,6 +882,7 @@ async function tick() {
   mode = s.mode || 'live';
   rep = s.replay || null;
   steps = (rep && rep.steps) || [];
+  liveStep = s.live_step || null;
   updateModeChrome(s);
   if (mode === 'replay') {
     updateReplayUI();
@@ -746,6 +892,8 @@ async function tick() {
       if (idx >= 0) stepIdx = idx;   // card follows the cursor
       renderStepCard();
     }
+  } else {
+    renderStepCard();   // live card: narrates the current situation (or stays hidden)
   }
   hist = s.history || [];
   serverInfo = s.server_info || {};

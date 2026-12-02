@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-server.py — live pipeline-bubble monitor for a running LLM inference engine.
+server.py — Pipeline Bubbles: live monitor for a running LLM inference engine.
 
 Online mode (/live)
   * polls the engine's /metrics every N seconds (read-only, no impact on serving)
@@ -512,25 +512,38 @@ class LiveMonitor:
         def ts(i):   return pts[i]['ts']
 
         def stats(a, b, kind, extra):
+            """Window aggregates + the evidence the narration cites."""
             a, b = a, min(b, n - 1)
             sl = pts[a:b + 1]
+            first, last = sl[0], sl[-1]
             st = dict(extra or {})
-            if kind == 'idle':
-                occ = min(total or 1, (pts[b].get('kvUsed') or 0) + (pts[b].get('kvEvict') or 0))
-                st.update(occ=occ, total=total, dur=round(ts(b) - ts(a), 1))
-            elif kind in ('completion', 'retraction'):
-                st['tok'] = round(max((p.get('promptTokRate') or 0) for p in sl))
-                st['run'] = int(max((p.get('running') or 0) for p in sl))
-            elif kind in ('arrival', 'admission'):
-                st['run'] = int(max((p.get('running') or 0) for p in sl))
-            elif kind == 'queued':
-                st['qmax'] = int(max((p.get('queue') or 0) for p in sl))
-                st['dur'] = round(ts(b) - ts(a), 1)
-            elif kind == 'decode':
+            st.update(
+                dur=round(ts(b) - ts(a), 1),
+                run=int(max((p.get('running') or 0) for p in sl)),
+                qmax=int(max((p.get('queue') or 0) for p in sl)),
+                kvAvail=last.get('kvAvail'),
+                occ=min(total or 1, (last.get('kvUsed') or 0) + (last.get('kvEvict') or 0)),
+                total=total,
+                hit=last.get('hitRate'),
+            )
+            # counters are batched at completion -> window sums, not max rates
+            st['tok'] = round(sum((p.get('promptTokRate') or 0) * (p.get('dt') or 0) for p in sl))
+            st['gen'] = round(sum((p.get('genTokRate') or 0) * (p.get('dt') or 0) for p in sl))
+            if kind in ('arrival', 'admission'):
+                st['q'] = int(first.get('queue') or 0)
+            if kind in ('completion', 'retraction'):
+                st['retr'] = int(sum((p.get('retractedDelta') or 0) for p in sl))
+            if kind == 'queued':
+                st['qstart'] = int(first.get('queue') or 0)
+                qs = [p.get('avgQueue') for p in sl if p.get('avgQueue')]
+                st['qavg'] = round(sum(qs) / len(qs), 2) if qs else None
+            if kind == 'decode':
                 runs = [p.get('running') or 0 for p in sl]
                 rates = [p.get('decodeRate') for p in sl if p.get('decodeRate')]
                 st['n'] = int(round(sum(runs) / len(runs))) if runs else 0
                 st['rate'] = round(sum(rates) / len(rates)) if rates else None
+                itls = [p.get('avgITL') for p in sl if p.get('avgITL')]
+                st['itl'] = round(1000 * sum(itls) / len(itls), 1) if itls else None
             return st
 
         steps = []
@@ -681,6 +694,62 @@ class LiveMonitor:
     def replay_state(self):
         with self.lock:
             return self._replay_state_locked()
+
+    def live_step(self):
+        """The current scheduling situation, for the live narration card.
+
+        Same 'kinds' as the replay walkthrough, judged from the last two
+        ingested points (a transition beats the standing state) plus the
+        standing bubble flags ②④⑤⑥ on the newest point."""
+        with self.lock:
+            hist = list(self.history)
+            info = self.server_info
+        if len(hist) < 2:
+            return None
+        p0, p1 = hist[-2], hist[-1]
+        run0, run1 = p0.get('running') or 0, p1.get('running') or 0
+        que0, que1 = p0.get('queue') or 0, p1.get('queue') or 0
+        dt = p1.get('dt') or 0
+        total = info.get('kv_total') or (p1.get('kvTotal') or 0)
+        st = {
+            'ts': p1['ts'],
+            'dur': dt,
+            'run': run1,
+            'qmax': que1,
+            'kvAvail': p1.get('kvAvail'),
+            'occ': min(total or 1, (p1.get('kvUsed') or 0) + (p1.get('kvEvict') or 0)),
+            'total': total,
+            'hit': p1.get('hitRate'),
+            'tok': round((p1.get('promptTokRate') or 0) * dt),
+            'gen': round((p1.get('genTokRate') or 0) * dt),
+            'rate': p1.get('decodeRate'),
+            'itl': round(1000 * p1['avgITL'], 1) if p1.get('avgITL') else None,
+        }
+        if run0 == 0 and run1 > 0:
+            kind, n = 'arrival', run1
+        elif run1 > run0:
+            kind, n = 'admission', run1 - run0
+        elif run1 < run0:
+            kind = 'retraction' if (p1.get('retractedDelta') or 0) > 0 else 'completion'
+            n = run0 - run1
+        elif que0 == 0 and que1 > 0:
+            kind, n = 'queued', que1
+        elif run1 == 0 and que1 == 0:
+            kind, n = 'idle', 0
+        elif p1.get('b2'):
+            kind, n = 'kvgate', 0
+        elif p1.get('b4'):
+            kind, n = 'prefill', 0
+        elif run1 > 0:
+            kind, n = 'decode', run1
+        else:
+            kind, n = 'idle', 0
+        if kind in ('completion', 'retraction'):
+            st['retr'] = int(p1.get('retractedDelta') or 0)
+        if kind == 'queued':
+            st['qstart'] = que1
+        st['n'] = n
+        return {'kind': kind, 'stats': st}
 
     def replay_control(self, action, speed=None, frac=None, ts=None):
         if not self.replay:
@@ -880,7 +949,8 @@ class LiveMonitor:
                 'replay': st,
                 'record': None,
             }
-        with self.lock:
+        live = self.live_step()   # takes the lock itself; computed pre-lock so
+        with self.lock:           # it can be included without re-entrancy
             point = self.history[-1] if self.history else None
             point = dict(point) if point else {}
             hist = [dict(h) for h in list(self.history)[-240:]]
@@ -904,6 +974,7 @@ class LiveMonitor:
                 'bubble_notes': notes,
                 'history': hist,
                 'probes': probes,
+                'live_step': live,
                 'replay': None,
                 'record': ({'active': self._rec_fh is not None, 'path': self.record_path}
                            if self.record_path else None),
@@ -920,7 +991,7 @@ class LiveMonitor:
         return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Live pipeline bubbles</title>
+<title>Pipeline Bubbles</title>
 <style>
   body {{ background:#0b0f1a; color:#cbd5e1; font:15px/1.5 system-ui,sans-serif;
          display:flex; min-height:100vh; margin:0; align-items:center; justify-content:center; }}
@@ -936,7 +1007,7 @@ class LiveMonitor:
   .live .dot {{ background:#10b981; }} .replay .dot {{ background:#7c3aed; }}
 </style></head><body>
 <div class="box">
-  <h1>Live pipeline bubbles</h1>
+  <h1>Pipeline Bubbles</h1>
   <p class="sub">this server runs both modes &mdash; pick one</p>
   <a class="mode live" href="/live"><h2><span class="dot"></span>Live engine</h2>
      <p>{self.engine_base} &middot; /metrics @ {self.poll:g} Hz &middot; probes enabled</p></a>
@@ -1139,7 +1210,7 @@ def main():
                       or os.environ.get('ENGINE_BASE_URL')
                       or 'http://127.0.0.1:30000')
     ap = argparse.ArgumentParser(
-        description='Live pipeline-bubble monitor for a running LLM inference engine.')
+        description='Pipeline Bubbles: live monitor for a running LLM inference engine.')
     ap.add_argument('--engine', default=default_engine,
                     help='engine base URL, no trailing path (default: $SGLANG_BASE_URL or ' + default_engine + ')')
     ap.add_argument('--model', default=None,

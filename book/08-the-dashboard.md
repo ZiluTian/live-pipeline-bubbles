@@ -1,7 +1,7 @@
 # 08 · The dashboard
 
 The front end is one static page (`live.html`), one stylesheet, and one
-~760-line script (`live.js`) with **no dependencies** — no chart library, no
+~900-line script (`live.js`) with **no dependencies** — no chart library, no
 CDN, no build step. The server ships all three on one port, which is what made
 "a local server" the right call (Chapter 3, decision 6).
 
@@ -21,7 +21,8 @@ the whole world the page needs:
   "bubbles": { "b1": false, … },
   "bubble_notes": { "b1": "queue clear", … },
   "history": [ …~240 points… ],
-  "probes": [ …last 20… ]
+  "probes": [ …last 20… ],
+  "live_step": { "kind": "decode", "stats": { … } }
 }
 ```
 
@@ -145,14 +146,18 @@ end`), and the blurb + footer swap to say the data is a recorded trace going
 through the live pipeline. Symmetrically, live mode with `--record` shows a
 `● REC <path>` badge so nobody has to wonder why the trace file is growing.
 
-## The walkthrough (how the scheduler works, step by step)
+## The walkthrough (how the scheduler works)
 
 Replay doubles as a teaching tool, and the walkthrough is where that lands. A
 four-minute trace, played back, shows you *that* the scheduler did things;
 it does not tell you *what* each visible event means, or *why*. The
 walkthrough turns the recorded points into a step-by-step narration of the
 scheduling decisions — and it stays honest the same way everything else does:
-it only narrates what the gauges actually show.
+it only narrates what the gauges actually show. The card is a **default
+feature of both pages**: in replay it walks the recorded timeline with a
+source-level narration, and on `/live` it narrates the *current* situation
+(from the last two polls, high-level) — same card, same highlights, two
+registers, because live updates twice a second while replay has all day.
 
 ### Step detection (server side)
 
@@ -177,7 +182,10 @@ the timeline in two passes:
 Each step carries `{kind, start, end, stats}`. `start`/`end` are recorded-clock
 timestamps, and `stats` are just aggregates over that window: how many
 arrived, the queue's peak depth, the average decode rate, the prompt-token
-jump. Blips are dropped (except the story beats themselves — a 0.5 s arrival
+jump — plus the evidence the deep narration cites: KV occupancy at the step's
+end (active + cache, over the budget), free tokens against the chunk gate,
+the cache-hit rate, the windowed ITL, and the retraction delta when it
+matters. Blips are dropped (except the story beats themselves — a 0.5 s arrival
 is still an arrival), and a very busy trace caps at 60 steps, prioritizing
 beats over filler. The list ships in the snapshot as `replay.steps`.
 
@@ -188,15 +196,16 @@ whole point of a teaching tool that must not lie.
 
 ### The card, the dots, the highlights (client side)
 
-The walkthrough is a **default feature of the replay page, not an add-on**:
-`stepOpen` starts out `true`, so as soon as the trace is ingested — and the
-replay is playing, which is also the default — the card is on and narrating
-the first step. Close it with the card's ✕ when you just want to watch the
-panels; while the card is closed, a "how it works" button appears in the
-transport as the way back (it is hidden entirely while the card is on, so
-the default view carries no toggle for a default feature). The default is
-harmless on `/live`: a live snapshot has no `replay` object, so `steps`
-stays empty and the card never shows there.
+The card is a **default feature of both pages, not an add-on**: `stepOpen`
+starts out `true`, so as soon as there is something to say — the trace
+ingested in replay, two ingested polls on `/live` — the card is on and
+narrating. Close it with the card's ✕ when you just want to watch the
+panels; while the card is closed, a "how it works" button appears next to the
+transport (where the transport would be, on `/live`) as the way back — it is
+hidden entirely while the card is on, so the default view carries no toggle
+for a default feature.
+
+In replay the card walks the detected step list:
 
 - **The card** sits below the transport: `step N / M` with the recorded time
   span, a kind chip, a one-line title ("Concurrent arrival — 2 requests",
@@ -213,6 +222,14 @@ stays empty and the card never shows there.
   is talking about (arrival → ①②, completion → ④②, decode → ⑥, idle → ⑤②),
   so while the story is told, the eye is pointed at the evidence.
 
+On `/live` the same card has one situation instead of a list: it narrates
+`s.live_step` (Chapter 4) with the high-level register — a couple of
+sentences, the current numbers, the same highlights — and re-renders on every
+poll, so the narration tracks the engine rather than a cursor. What it drops
+in that mode is the step machinery: no `«` / `»`, no auto-play, no scrubber
+dots (there is no recorded timeline), and the `step N / M` counter becomes a
+live clock.
+
 The narrations also carry the honest-facts list from Chapter 2, because a
 walkthrough is exactly where those facts get taught: prompt tokens batch at
 *completion*, so ④ lights at the *end* of a request's life, not the start of
@@ -220,6 +237,19 @@ its prefill; a finished request's KV does not free up, it becomes evictable
 radix-cache; the slot count is continuous-batching economics, not a
 tensor-parallelism knob; and a "mixed pass" is a prefill chunk sharing a
 forward pass with the one decode token every running stream produces.
+
+In replay the narration goes one level deeper still: it names the machinery.
+Each beat is grounded in the SGLang source (verified against v0.5.x) —
+`event_loop_normal()` in `scheduler.py` spinning the loop even when idle,
+`get_next_batch_to_run()` pulling the next request off the `waiting_queue`
+under the slot cap and the KV gate, `running_batch.merge_batch()`
+(`schedule_batch.py`) forming the mixed pass, `check_decode_mem()` /
+`retract_decode()` when the pool can't cover the next decode step,
+`release_kv_cache()` handing a finished request's KV to the radix tree, and
+`match_prefix()` / `evict()` deciding what the next prefill gets to skip. A
+teaching tool that cites its sources: every number in the narration comes
+from the trace's own gauges, and every function name can be opened and
+followed.
 
 ## Why canvas, not DOM/SVG, and no chart library
 

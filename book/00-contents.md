@@ -1,4 +1,4 @@
-# Live Pipeline Bubbles — Design & Implementation
+# Pipeline Bubbles — Design & Implementation
 
 *A book about building a live monitor for a running LLM inference engine: what
 the engine actually tells us, how we turn that into a picture, and every design
@@ -37,7 +37,7 @@ how to adapt for other engines (Chapter 9).
 | [05](05-metric-aggregation.md) | Metric aggregation | Parsing Prometheus text, collapsing rank-duplicates, summing label splits, histogram buckets, counter deltas with reset detection, and the logical-name abstraction. |
 | [06](06-bubble-detection.md) | Bubble detection | The ①–⑥ rules, thresholds, and why ③ is inferred. |
 | [07](07-probe-layer.md) | The probe layer | Why probes exist, SSE streaming, reasoning models, TTFT/ITL/E2E math, caps, and the live tail. |
-| [08](08-the-dashboard.md) | The dashboard | The four canvas panels, chips, bubble strip, probe table + tail, the replay transport (play/pause, ±60 s, 1×–64×, scrub), the step-by-step scheduling walkthrough, and the drawing choices (log scale, stacked KV, prompt-as-spike). |
+| [08](08-the-dashboard.md) | The dashboard | The four canvas panels, chips, bubble strip, probe table + tail, the replay transport (play/pause, ±60 s, 1×–64×, scrub), the "how it works" card — step-by-step source-level narration in replay, high-level current-situation narration on live — and the drawing choices (log scale, stacked KV, prompt-as-spike). |
 | [09](09-portability.md) | Portability | Pointing it at another model/host, the logical-signal contract, the `--metrics` mapping, and graceful degradation. |
 | [10](10-pitfalls-and-lessons.md) | Pitfalls & lessons | Every bug that mattered — including a `deque` that doesn't slice — and the design choices each one forced. |
 
