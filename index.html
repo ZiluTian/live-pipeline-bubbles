@@ -33,6 +33,7 @@
     <div class="hero-cta">
       <a class="btn solid" href="ch/01-two-phases.html">Start reading <span>→</span></a>
       <a class="btn ghost" href="sim.html">Try the simulator <span>→</span></a>
+      <a class="btn ghost" href="pool.html">Explore the device pool <span>→</span></a>
       <a class="btn ghost" href="#intro">Who this is for ↓</a>
     </div>
   </div>
@@ -67,6 +68,11 @@ how to adapt for other engines (Chapter 13).</p>
 reference engine's event loop, animated — requests arrive, get chunked into
 4,096-token passes, queue, prefill, and join the decode batch, in separate or
 mixed passes.</p>
+<p>The site also carries a second instrument — the <strong>device pool simulator</strong>
+(<a href="pool.html">try it</a>): a stripped-down model after LLMServingSim 2.0 (Cho et
+al., ISPASS 2026), in which one server hosts two heterogeneous accelerators
+and a single runtime loop — routing, batch formation, phase mapping, KV
+handoff, a host-DRAM tier and three-state power — all evolve together.</p>
 </section>
 <section class="toc-section" id="contents">
   <h2 class="sec-title">Contents</h2>

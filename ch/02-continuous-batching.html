@@ -194,6 +194,12 @@ workload, open the <a href="../sim.html">simulator</a> and toggle <strong>Separa
 mid-run: in separate mode the decoder cards go ⏸ through each prefill pass,
 in mixed mode every pass is one blue-violet <code>[1, C+B, h]</code> list — and the
 token cadence barely changes, which is the whole point.</p>
+<p>That simulator models one engine on one device. The site's
+<a href="../pool.html">device-pool simulator</a> zooms out one level — a stripped-down
+model after LLMServingSim 2.0 (ISPASS 2026) — where two heterogeneous
+accelerators share one runtime loop and the questions become <em>which</em> device
+runs <em>which</em> phase, how the KV cache moves between them, and what the whole
+server draws in watts.</p>
 <h2 id="the-slot-cap">The slot cap</h2>
 <p><code>max_running_requests</code> = 4 on the reference engine: the hard cap on requests
 in the running batch. The cap is not a hardware limit — it is a

@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The device pool, animated — Pipeline Bubbles</title>
+<meta name="description" content="A stripped-down interactive model of LLMServingSim 2.0 (ISPASS 2026): one server, two heterogeneous accelerators, one runtime loop — routing, batch formation, phase mapping, KV handoff, a host-DRAM tier, and a three-state power model.">
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./pool.css">
+</head>
+<body id="pool">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <a class="topbar-brand" href="index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="sim.html">Scheduler sim</a>
+    <a href="index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+
+<main class="pool-wrap">
+  <div class="chapter-eyebrow">Interactive simulator · model after LLMServingSim 2.0 (ISPASS 2026)</div>
+  <h1>The device pool, animated</h1>
+  <p class="chapter-blurb">One server, two accelerators, one runtime loop — a stripped-down
+  LLMServingSim 2.0. Requests arrive (Poisson), the router queues them, and each device forms
+  batches from <em>profile-based operator latencies</em>. Map prefill and decode onto the pool,
+  flip the host-DRAM tier, and watch routing, batching, KV handoff, memory pressure and power
+  evolve together — the interactions the paper's simulator makes analyzable.</p>
+
+  <div class="sim-controls" role="group" aria-label="Simulator controls">
+    <div class="seg" id="hwSeg" role="group" aria-label="Hardware">
+      <button data-hw="homog">A + A</button>
+      <button data-hw="hetero" class="on">A + B</button>
+    </div>
+    <div class="seg" id="mapSeg" role="group" aria-label="Phase mapping">
+      <button data-mode="all-a">All on dev 0</button>
+      <button data-mode="split" class="on">Split P→dev 0 · D→dev 1</button>
+      <button data-mode="all-b">All on dev 1</button>
+    </div>
+    <div class="seg" id="hostSeg" role="group" aria-label="Host tier">
+      <button data-host="on" class="on">Host tier on</button>
+      <button data-host="off">off</button>
+    </div>
+    <div class="seg" id="lamSeg" role="group" aria-label="Arrival rate">
+      <button data-lambda="1">1/s</button>
+      <button data-lambda="2" class="on">2/s</button>
+      <button data-lambda="5">5/s</button>
+      <button data-lambda="10">10/s</button>
+    </div>
+    <div class="seg" id="speedSeg" role="group" aria-label="Speed">
+      <button data-speed="0.5">0.5×</button>
+      <button data-speed="1" class="on">1×</button>
+      <button data-speed="2">2×</button>
+      <button data-speed="4">4×</button>
+    </div>
+    <button class="cbtn" id="btnPlay" aria-pressed="true">⏸ Pause</button>
+    <button class="cbtn" id="btnStep">Step event</button>
+    <button class="cbtn" id="btnAdd">+ Request</button>
+    <button class="cbtn" id="btnBurst">+ Burst ×3</button>
+    <button class="cbtn" id="btnReset">↺ Reset</button>
+  </div>
+
+  <div class="pool-grid">
+    <section class="sim-col" aria-label="Device pool">
+      <h2 class="sim-h">Device pool <span class="sim-sub-inline">— two accelerators, one model</span></h2>
+      <p class="sim-sub">dev 0 is the compute-dense device (fast prefill, slow decode); dev 1 is
+      bandwidth-dense (slow prefill, fast decode, a smaller KV pool). Latencies are profiles,
+      not physics.</p>
+      <div id="devList"></div>
+    </section>
+
+    <section class="sim-col" aria-label="Data path">
+      <h2 class="sim-h">Data path</h2>
+      <p class="sim-sub">where the KV actually is, and how it moves: the intra-node handoff and
+      the host-DRAM tier.</p>
+      <div id="ioList"></div>
+    </section>
+
+    <section class="sim-col" aria-label="Requests">
+      <h2 class="sim-h">Requests</h2>
+      <p class="sim-sub">live latency breakdown — <b style="color:#f59e0b">queue</b> ·
+      <b style="color:#3b82f6">prefill</b> · <b style="color:#8b5cf6">handoff</b> ·
+      <b style="color:#10b981">decode</b></p>
+      <div id="reqList"></div>
+    </section>
+  </div>
+
+  <div class="sim-stats" id="statsRow"></div>
+
+  <div class="ts-row">
+    <div class="ts-card"><span class="ts-label">Throughput (tok/s)</span><span class="ts-sub" id="tsTps"></span>
+      <div id="sparkTps"></div></div>
+    <div class="ts-card"><span class="ts-label">Total power (W)</span><span class="ts-sub" id="tsPow"></span>
+      <div id="sparkPow"></div></div>
+  </div>
+
+  <section class="sim-col" aria-label="Runtime log">
+    <h2 class="sim-h">The runtime loop <span class="sim-sub-inline">— the last nine decisions</span></h2>
+    <p class="sim-sub">What LLMServingSim 2.0 calls the Serving Engine: the router dispatches, the
+    device forms a batch, the "execution graph" runs for its profiled duration, and the outcome
+    feeds the next decision.</p>
+    <div class="logcard" id="logList"></div>
+  </section>
+
+  <section class="sim-notes-sec">
+    <h2 class="sim-h">What to look for</h2>
+    <div class="sim-notes">
+      <div class="note-card">
+        <h3>One loop, two devices</h3>
+        <p>There is no separate "scheduler" and "hardware" — the paper's point. Routing, batch
+        formation, phase mapping, KV movement and power states all happen in one runtime loop,
+        and performance <em>emerges</em> from their interaction. Switch the mapping mid-run:
+        in-flight work is absorbed, queues rebuild, and the new steady state is a different
+        animal.</p>
+      </div>
+      <div class="note-card">
+        <h3>Phase split pays for itself</h3>
+        <p>With <b>Split</b> mapping, prefill on dev 0 and decode on dev 1 run
+        <em>in parallel</em>: TTFT ≈ dev 0's prefill + the link handoff (a few ms for a short
+        prompt, ~30 ms for a 4k one), while TPOT tracks dev 1's faster decode (~12 ms at full
+        batch vs ~20 ms on dev 0). Switch to <b>All on dev 0</b> and watch decode slow down while
+        dev 1 burns 20 W in standby — hardware you paid for, doing nothing.</p>
+      </div>
+      <div class="note-card">
+        <h3>KV has to move</h3>
+        <p>A decode token cannot exist before the prompt's KV reaches the decode device. Over a
+        PCIe-class intra-node link (25 GB/s — the paper's A6000 config) a 4k-token prompt takes
+        ~34 ms: a real slice of every split request's TTFT, shown as the <b style="color:#7c3aed">violet</b>
+        segment in the per-request bar. And one link serves both directions of the split, so two
+        handoffs serialize — watch "queued behind" when prefill outpaces the link.</p>
+      </div>
+      <div class="note-card">
+        <h3>Memory tiers and power states</h3>
+        <p>dev 1's KV pool is the tight one (36,000 tokens). When it crosses the 90% gate,
+        streams move to the host-DRAM tier: admission continues, but every decode pass costs
+        +6 ms — capacity bought with latency. The system-prompt prefix (2,048 tokens) caches on
+        that tier after its first request, cutting later prefills. Devices sleep to standby
+        (20 W) after 300 ms idle and pay 30 ms to wake — drop the arrival rate to 1/s and watch
+        the power trace pulse.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="index.html">book</a> · <a href="sim.html">scheduler sim</a> · model after
+  <a href="https://arxiv.org/abs/2602.23036" target="_blank" rel="noopener">LLMServingSim 2.0</a>
+  (Cho et al., ISPASS 2026) — latencies, power states and pool sizes are illustrative profiles</span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+<script src="book.js" defer></script>
+<script src="pool.js" defer></script>
+</body>
+</html>
