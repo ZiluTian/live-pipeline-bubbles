@@ -23,9 +23,10 @@ Each request's life has two phases, in order:
   the *entire* conversation (prompt + everything generated so far) from the
   **KV cache**, computes one new token, and appends its KV.
 
-The two phases almost never overlap inside a single request — prefill must
-finish before the first decode token exists. But a serving engine runs *many*
-requests at once, and that is where the scheduler lives.
+The two phases never overlap inside a single request: the first decode
+token is the *output* of prefill, so no decode step can exist before
+prefill has finished. But a serving engine runs *many* requests at once,
+and that is where the scheduler lives.
 
 ## Prefill: the big parallel pass
 
@@ -101,9 +102,14 @@ The phases also differ in *how* batching helps, and it is worth being precise:
   The budget exists because one giant prefill would stall every decoder for
   its whole duration.
 
-A single request can't overlap its own phases, but the engine can overlap
-*requests*: while one request prefills, others decode. What one pass
-actually contains, and who gets to be in it, is the next chapter.
+A single request can't overlap its own phases — but the engine overlaps
+*requests*, and that is where the subtlety is: the phases are interleaved
+*across passes*, not inside one. While a new request is being prefilled,
+the running decoders do not get a token — they wait, and their
+inter-token latency stretches over those prefill passes (the ITL blip you
+will see in the dashboard later). Pass by pass, the scheduler decides
+which kind of work runs next — prefill if there is prefill work, otherwise
+decode; who gets admitted, and on what budgets, is the next chapter.
 
 ## A number sense for the reference engine
 

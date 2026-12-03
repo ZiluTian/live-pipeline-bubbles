@@ -49,8 +49,9 @@ than a process that has died. Second, step 2 is the entire scheduler:
 
 ## The one rule to memorize: prefill first
 
-`get_next_batch_to_run()` is long, but its decision reduces to one rule, and
-it is the single most important fact for reading the dashboard:
+`get_next_batch_to_run()` is long, but its decision reduces to one rule —
+and it answers the question Chapter 1 left open, because a pass carries
+*one kind of work, not both*:
 
 > **If there is prefill work, the prefill runs. Otherwise the decode batch
 > runs.**
