@@ -46,6 +46,9 @@ enough to stall every running decoder for the entire prefill. Chunked
 prefill caps the prefill half of a pass at <code>chunked_prefill_size</code> tokens —
 <strong>4,096</strong> on the reference engine — and the chunk <em>is</em> the prefill budget of
 a pass: a hard token budget, like the slot cap is a request budget.</p>
+<p>In the shape language of Chapter 1, a chunk is a <code>[1, C, h]</code> pass — the
+same forward a decode step uses, with the sequence dimension set to 4,096
+instead of 1.</p>
 <p>It is a pure ITL/throughput knob. Smaller chunk → smoother decode (shorter
 prefill passes) at the cost of more pass overhead per prompt; larger chunk →
 less overhead, longer decode stalls. A configuration value, not a constant

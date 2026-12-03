@@ -29,7 +29,7 @@
     <div class="hero-eyebrow">A design &amp; implementation book</div>
     <h1>Pipeline&nbsp;Bubbles</h1>
     <p class="hero-tag">A book about how an LLM inference engine schedules its work — and about the ~1,100-line monitor built to show you, pass by pass, exactly where it waits.</p>
-    <div class="hero-stats">14 chapters · ~104 min read · one 1,100-line Python file · zero dependencies</div>
+    <div class="hero-stats">14 chapters · ~109 min read · one 1,100-line Python file · zero dependencies</div>
     <div class="hero-cta">
       <a class="btn solid" href="ch/01-two-phases.html">Start reading <span>→</span></a>
       <a class="btn ghost" href="#intro">Who this is for ↓</a>
@@ -74,7 +74,7 @@ how to adapt for other engines (Chapter 13).</p>
 <a class="toc-card" href="ch/01-two-phases.html">
   <span class="toc-num">01</span>
   <span class="toc-title">Prefill and decode</span>
-  <span class="toc-blurb">The two phases of a request, why they're different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.</span>
+  <span class="toc-blurb">The two phases of a request, priced in FLOPs and bytes: the roofline equations behind compute-bound prefill and bandwidth-bound decode, the tensor shapes a batched pass presents to the model, and the asymmetry the whole scheduler exists to manage.</span>
 </a>
 <a class="toc-card" href="ch/02-continuous-batching.html">
   <span class="toc-num">02</span>

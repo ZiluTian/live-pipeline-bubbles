@@ -149,11 +149,15 @@ which one you're watching.</p>
 prefill/decode passes. Steady state: four decode requests running —
 including, if you're reading this on the machine next to it, <em>this
 conversation</em>.</p>
+<p>The <em>shape</em> column is what the model actually receives each pass (Chapter
+1, "The pass, as shapes"): one token per stream for a decode pass, a flat
+list of prompt tokens for a prefill pass.</p>
 <div class="table-scroll"><table>
 <thead>
 <tr>
 <th>step</th>
 <th>pass contents</th>
+<th>shape (what the GPU sees)</th>
 <th>what the dashboard shows</th>
 </tr>
 </thead>
@@ -161,40 +165,48 @@ conversation</em>.</p>
 <tr>
 <td>P0</td>
 <td>4 decode tokens (one per stream)</td>
+<td><code>[4, 1, h]</code></td>
 <td>steady decode rate (~300–600 tok/s); flat ITL</td>
 </tr>
 <tr>
 <td>one request finishes</td>
+<td>—</td>
 <td>—</td>
 <td>running 4→3; the prompt counter jumps by its prompt size → <strong>④ spike</strong> in the throughput panel</td>
 </tr>
 <tr>
 <td>a 9,000-token request arrives</td>
 <td>—</td>
+<td>—</td>
 <td>the freed slot admits it: <code>queue</code> stays 0 while it prefills; free KV drops ~4,096 for chunk 1</td>
 </tr>
 <tr>
 <td>P1</td>
 <td>prefill chunk 1 (4,096) — decoders wait</td>
+<td><code>[1, 4,096, h]</code></td>
 <td>the pass stretches; the 3 decoders get no token this pass → <strong>ITL blip</strong> in the latency panel</td>
 </tr>
 <tr>
 <td>P2</td>
 <td>prefill chunk 2 (4,096)</td>
+<td><code>[1, 4,096, h]</code></td>
 <td>same shape; KV pressure grows</td>
 </tr>
 <tr>
 <td>P3</td>
 <td>prefill chunk 3 (808)</td>
+<td><code>[1, 808, h]</code></td>
 <td>prefill done; next iteration merges the request into the running batch</td>
 </tr>
 <tr>
 <td>P4…</td>
 <td>4 decode tokens</td>
+<td><code>[4, 1, h]</code></td>
 <td>full batch again; ITL recovers</td>
 </tr>
 <tr>
 <td>the 9k request finishes</td>
+<td>—</td>
 <td>—</td>
 <td>running 4→3; prompt counter jumps ~9,000 in one window → <strong>④ spike</strong></td>
 </tr>

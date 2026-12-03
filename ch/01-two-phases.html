@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>01 · Prefill and decode — Pipeline Bubbles</title>
-<meta name="description" content="The two phases of a request, why they&#x27;re different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.">
+<meta name="description" content="The two phases of a request, priced in FLOPs and bytes: the roofline equations behind compute-bound prefill and bandwidth-bound decode, the tensor shapes a batched pass presents to the model, and the asymmetry the whole scheduler exists to manage.">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -28,13 +28,13 @@
 <nav class="chapters" aria-label="Chapters">
 <div class="side-label side-part">Part I — The scheduler</div><a class="side-ch active" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
 </nav>
-<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#anatomy-of-a-request">Anatomy of a request</a><a class="side-h2" href="#prefill-the-big-parallel-pass">Prefill: the big parallel pass</a><a class="side-h2" href="#decode-the-one-token-at-a-time-grind">Decode: the one-token-at-a-time grind</a><a class="side-h2" href="#the-asymmetry-tabulated">The asymmetry, tabulated</a><a class="side-h2" href="#what-sharing-buys-in-each-phase">What sharing buys in each phase</a><a class="side-h2" href="#a-number-sense-for-the-reference-engine">A number sense for the reference engine</a></nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#anatomy-of-a-request">Anatomy of a request</a><a class="side-h2" href="#prefill-the-big-parallel-pass">Prefill: the big parallel pass</a><a class="side-h2" href="#decode-the-one-token-at-a-time-grind">Decode: the one-token-at-a-time grind</a><a class="side-h2" href="#the-asymmetry-tabulated">The asymmetry, tabulated</a><a class="side-h2" href="#what-sharing-buys-in-each-phase">What sharing buys in each phase</a><a class="side-h2" href="#the-pass-as-shapes">The pass, as shapes</a><a class="side-h2" href="#a-number-sense-for-the-reference-engine">A number sense for the reference engine</a></nav>
 </aside>
 <main class="content">
 <article>
-  <div class="chapter-eyebrow">Part I · Chapter 01 · 6 min read</div>
+  <div class="chapter-eyebrow">Part I · Chapter 01 · 11 min read</div>
   <h1>Prefill and decode</h1>
-  <p class="chapter-blurb">The two phases of a request, why they're different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.</p>
+  <p class="chapter-blurb">The two phases of a request, priced in FLOPs and bytes: the roofline equations behind compute-bound prefill and bandwidth-bound decode, the tensor shapes a batched pass presents to the model, and the asymmetry the whole scheduler exists to manage.</p>
   <p class="dropcap">Before we can watch a scheduler, we have to know what it is scheduling. Every
 request on a running LLM engine passes through two phases that are different
 animals in every way that matters — what work they do, which resource limits
@@ -66,6 +66,25 @@ The dominant cost is the matrix multiplications (the "big GEMM"), with
 attention scaling roughly quadratically in prompt length. Prefill is
 therefore <strong>compute-bound</strong> — the GPU's arithmetic units are the bottleneck
 — and it is fast per token, but it does <em>all</em> of the prompt's work up front.</p>
+<p>The price of a pass, in FLOPs:</p>
+<blockquote>
+<p>A prompt of length <code>P</code> on a model with <code>N</code> parameters costs the prefill
+pass about <strong><code>2·N·P</code></strong> floating-point operations: every one of the <code>P</code>
+positions is pushed through every weight matrix, and each
+multiply-accumulate is 2 FLOPs. Attention adds the quadratic term,
+<strong><code>≈ 4·L·h·P²</code></strong> (causal self-attention, <code>L</code> layers, hidden size <code>h</code>).
+So the pass takes roughly</p>
+<p><code>t_prefill ≈ (2·N·P) / F_peak</code></p>
+<p>where <code>F_peak</code> is the GPU's peak FLOPs. Two facts fall out of that
+equation and both keep coming back. First, the <em>GEMM</em> cost <strong>per
+token</strong> is <code>2·N</code> — independent of <code>P</code>: a 40,000-token prompt and a
+40-token prompt pay the same per-token price; the long one costs more
+only because it has 1,000× the tokens. (Attention is the exception: it
+adds <code>O(P)</code> per token, so very long prompts get slower per token even
+before any KV has been written.) Second, the pass is <em>one</em> event — all
+<code>P</code> positions are in flight at once, which is what "parallel across
+tokens" means, and what the chunk budget in Chapter 4 exists to cap.</p>
+</blockquote>
 <p>Two properties follow, and both shape the scheduler:</p>
 <ol>
 <li><strong>Prefill is bursty work.</strong> Its size is set by the prompt, which varies
@@ -89,7 +108,33 @@ therefore <strong>compute-bound</strong> — the GPU's arithmetic units are the 
 matrix-vector multiplies. The dominant cost is <em>reading</em>: the model weights
 (multi-GB, in HBM) and the request's KV, on every single step. Decode is
 <strong>memory-bandwidth-bound</strong>, and its latency per token is the wall time of the
-pass.</p>
+pass. The price of a pass, in bytes:</p>
+<blockquote>
+<p>A decode pass carrying <code>B</code> streams moves <strong><code>W + K(1) + … + K(B)</code></strong> bytes —
+the weights <code>W</code> (streamed from HBM for the pass, <em>once</em>) plus each
+stream's own cached KV <code>K(i)</code> (its whole context, read for attention).
+The same pass does <code>2·N·B</code> FLOPs, but the bytes win:</p>
+<p><code>t_pass ≈ (W + K(1) + … + K(B)) / BW</code></p>
+<p>where <code>BW</code> is the HBM bandwidth in bytes/second. The arithmetic units
+finish their <code>2·N·B</code> FLOPs <em>while the bytes are still moving</em> — that is
+exactly what "memory-bandwidth-bound" means. And the equation does the
+whole economics of batching in one line: as <code>B</code> grows, the <code>K(i)</code> terms
+grow with it, but <strong><code>W</code> stays the same size</strong> — the weights are paid for
+once and shared by every stream in the pass. Total rate is <code>B / t_pass</code>;
+per-stream speed is <code>1 / t_pass</code>. Both are driven by the same <code>W</code>, split
+over more streams — which is why the dashboard's "streams × per-stream
+speed" product (below) is the number to read, and why ⑥ fires when the
+batch gets thin.</p>
+</blockquote>
+<p>Plugged into the reference engine (27B weights at ~4 bits, a little over
+15 GB in total → ≈ 8 GB per GPU under TP=2; the KV is FP8, so each
+<code>K(i)</code> is a few hundred KB per token of context — K and V, one byte per
+element, for every layer), a four-stream decode pass is a few
+milliseconds of HBM traffic, which is what the dashboard's measured
+≈ 160 tok/s <em>per stream</em> at a full batch says. A lone stream pays the
+same <code>W</code> to get one token out of the pass instead of four: same pass
+time, quarter the rate. (Order-of-magnitude estimate from the config —
+the dashboard's numbers are the ground truth.)</p>
 <p>One gauge on this engine measures the decode half's problem directly:
 <code>decode_sum_seq_lens</code> — the sum of context lengths in the running decode
 batch, i.e. how much KV the decode pass must stream. Long conversations make
@@ -122,6 +167,11 @@ though each step does less new work.</p>
 <td>memory bandwidth (HBM traffic)</td>
 </tr>
 <tr>
+<td>arithmetic intensity (FLOPs per byte moved)</td>
+<td><code>2·N·P / W</code> — grows with <code>P</code>, far above the roofline</td>
+<td><code>2·N·B / (W + ΣK)</code> — small even at <code>B = 4</code>, far below it</td>
+</tr>
+<tr>
 <td>cost growth</td>
 <td>fast with prompt length (attention ~quadratic)</td>
 <td>linear in context length, per pass</td>
@@ -138,6 +188,15 @@ though each step does less new work.</p>
 </tr>
 </tbody>
 </table></div>
+<p>The <em>arithmetic intensity</em> row is the whole argument in one line. Every
+GPU has a crossover point — the FLOPs-per-byte at which its arithmetic
+units exactly keep up with its HBM (hundreds, on modern hardware). Prefill
+sits <em>far above</em> it: each byte of weight moves a whole chunk's worth of
+tokens, so the bytes finish before the FLOPs do, and the pass is
+compute-bound. Decode sits <em>far below</em> it: each byte of weight moves at
+most a few tokens, so the FLOPs finish while the bytes are still moving,
+and the pass is bandwidth-bound. Same weights, same pass hardware —
+different bottleneck because the shapes are different (next section).</p>
 <p>Two workload shapes, one GPU. That is the whole problem the scheduler exists
 to solve: a steady drip of tiny, bandwidth-bound steps interleaved with
 bursts of big, compute-bound work, competing for a finite pool of KV that
@@ -149,7 +208,9 @@ both consume.</p>
   streamed from HBM for the pass either way; four streams sharing one pass
   read the weights once and produce four tokens. That is why a full decode
   batch (4 streams on the reference engine, ≈ 160 tok/s each ≈ 640 tok/s
-  total) beats a lone stream by an order of magnitude. Total decode rate is
+  total) does four times the work of a lone stream — at about the same
+  <em>per-stream</em> speed, because the shared <code>W</code> is what sets that speed. Total
+  decode rate is
   <em>streams × per-stream speed</em> — the product, which is why a panel that
   shows only one of the two lies.</li>
 <li><strong>Prefill sharing is limited by a pass budget.</strong> Several prompts can share
@@ -165,6 +226,66 @@ inter-token latency stretches over those prefill passes (the ITL blip you
 will see in the dashboard later). Pass by pass, the scheduler decides
 which kind of work runs next — prefill if there is prefill work, otherwise
 decode; who gets admitted, and on what budgets, is the next chapter.</p>
+<h2 id="the-pass-as-shapes">The pass, as shapes</h2>
+<p>At the tensor level, "prefill" and "decode" are just two shapes of the
+same forward pass. Let <code>h</code> be the model's hidden size (the length of every
+token's vector) and <code>ctx</code> a stream's context length so far:</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>pass</th>
+<th>what it carries</th>
+<th>input shape</th>
+<th>what comes out</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>decode, <code>B</code> streams</td>
+<td>one new token per stream</td>
+<td><code>[B, 1, h]</code></td>
+<td><code>B</code> hidden vectors — one output token per stream</td>
+</tr>
+<tr>
+<td>prefill, one request</td>
+<td>the whole prompt</td>
+<td><code>[1, P, h]</code></td>
+<td>the prompt's KV, written into the pool</td>
+</tr>
+<tr>
+<td>prefill, one chunk</td>
+<td>the next ≤ 4,096 tokens of a prompt</td>
+<td><code>[1, C, h]</code></td>
+<td>the chunk's KV</td>
+</tr>
+<tr>
+<td>prefill, packed</td>
+<td>several requests' chunks in one pass</td>
+<td><code>[1, T, h]</code>, <code>T</code> = total tokens in the pass</td>
+<td>the union; per-request boundaries kept in a side length list</td>
+</tr>
+</tbody>
+</table></div>
+<p>Three things about that table:</p>
+<ul>
+<li><strong>The batch dimension is the <em>token</em> count, not the request count.</strong> In a
+  prefill pass the model sees a flat list of tokens — SGLang's
+  <code>ScheduleBatch</code> literally stores the prefill <code>input_ids</code> flattened, with
+  one <code>seq_lens</code> entry per request — and the attention kernel uses those
+  lengths to keep request A's tokens from attending to request B's. One
+  request's prefill and four requests' prefill are the same code path;
+  only the lengths differ.</li>
+<li><strong>A decode pass is the prefill shape with the sequence dimension
+  collapsed to 1.</strong> <code>[B, 1, h]</code> is "B sequences of length 1" — and that
+  is why a decode step's long context lives in the KV pool rather than in
+  the pass: each position attends into its stream's cached <code>[ctx, h]</code> KV
+  (<code>K(i)</code> from the equation above), which is also why <code>decode_sum_seq_lens</code>
+  — the sum of <code>ctx</code> over the running batch — is the number the dashboard
+  watches for the decode half.</li>
+<li><strong>The weights are the same in every row of the table.</strong> <code>W</code> bytes per
+  pass, whichever shape it is — which is what the equations above price,
+  and what continuous batching (Chapter 2) exists to amortize.</li>
+</ul>
 <h2 id="a-number-sense-for-the-reference-engine">A number sense for the reference engine</h2>
 <p>The engine this book watches (SGLang v0.5.21 serving
 <code>RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead</code>):</p>
