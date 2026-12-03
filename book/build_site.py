@@ -7,6 +7,7 @@ static site (HTML + one CSS + one small JS + favicon + demo gif):
     <out>/index.html
     <out>/ch/NN-slug.html
     <out>/sim.html, sim.css, sim.js   (the interactive scheduler simulator)
+    <out>/pool.html, pool.css, pool.js (the device-pool simulator, after LLMServingSim 2.0)
     <out>/style.css, book.js, favicon.svg, assets/demo.gif
 
 Usage:
@@ -110,10 +111,10 @@ def render_code(m):
 def rewrite_links(src):
     """Rewrite relative links in Markdown *source* (so code blocks can't
     shadow them): ../x -> GitHub blob, NN-slug.md -> ch/NN-slug.html.
-    ../sim.html is the site's own simulator page (sibling of ch/), not a
-    repo file — it must stay site-relative."""
+    ../sim.html and ../pool.html are the site's own simulator pages
+    (siblings of ch/), not repo files — they must stay site-relative."""
     src = re.sub(r'\]\((\.\./[\w./-]+)\)',
-                 lambda m: m.group(0) if m.group(1) == '../sim.html'
+                 lambda m: m.group(0) if m.group(1) in ('../sim.html', '../pool.html')
                  else '](' + REPO + '/blob/main/' + m.group(1)[3:] + ')', src)
     src = re.sub(r'\]\((\d\d-[\w-]+\.md)\)',
                  lambda m: '](ch/' + m.group(1)[:-3] + '.html)', src)
@@ -327,6 +328,7 @@ def build_index(front_md):
     <div class="hero-cta">
       <a class="btn solid" href="ch/01-two-phases.html">Start reading <span>→</span></a>
       <a class="btn ghost" href="sim.html">Try the simulator <span>→</span></a>
+      <a class="btn ghost" href="pool.html">Explore the device pool <span>→</span></a>
       <a class="btn ghost" href="#intro">Who this is for ↓</a>
     </div>
   </div>
@@ -370,7 +372,8 @@ def main():
     site = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'site')
     os.makedirs(a.out, exist_ok=True)
     for f in ('style.css', 'book.js', 'favicon.svg',
-              'sim.html', 'sim.css', 'sim.js'):
+              'sim.html', 'sim.css', 'sim.js',
+              'pool.html', 'pool.css', 'pool.js'):
         with open(os.path.join(site, f), 'rb') as src, \
                 open(os.path.join(a.out, f), 'wb') as dst:
             dst.write(src.read())

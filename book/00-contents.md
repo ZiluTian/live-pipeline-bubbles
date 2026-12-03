@@ -42,6 +42,12 @@ reference engine's event loop, animated — requests arrive, get chunked into
 4,096-token passes, queue, prefill, and join the decode batch, in separate or
 mixed passes.
 
+The site also carries a second instrument — the **device pool simulator**
+([try it](pool.html)): a stripped-down model after LLMServingSim 2.0 (Cho et
+al., ISPASS 2026), in which one server hosts two heterogeneous accelerators
+and a single runtime loop — routing, batch formation, phase mapping, KV
+handoff, a host-DRAM tier and three-state power — all evolve together.
+
 ## Contents
 
 **Part I — The scheduler: how an LLM engine orders its work**

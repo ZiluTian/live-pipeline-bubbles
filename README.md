@@ -31,7 +31,11 @@ synthetic **probe** requests let you follow a *named* request through
 > [Table of contents](book/00-contents.md). Chapter 2 ships with an
 > [interactive simulator](https://zilutian.github.io/live-pipeline-bubbles/sim.html)
 > of the scheduler's event loop — chunking, the queue, admission, and
-> separate vs mixed passes.
+> separate vs mixed passes. The site also carries a
+> [device-pool simulator](https://zilutian.github.io/live-pipeline-bubbles/pool.html)
+> modeled after LLMServingSim 2.0 (ISPASS 2026): heterogeneous accelerators,
+> phase mapping, KV handoff, a host-DRAM tier and three-state power, in one
+> runtime loop.
 
 ## Demo
 

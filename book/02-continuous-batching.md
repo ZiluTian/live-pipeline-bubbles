@@ -150,6 +150,13 @@ mid-run: in separate mode the decoder cards go ⏸ through each prefill pass,
 in mixed mode every pass is one blue-violet `[1, C+B, h]` list — and the
 token cadence barely changes, which is the whole point.
 
+That simulator models one engine on one device. The site's
+[device-pool simulator](../pool.html) zooms out one level — a stripped-down
+model after LLMServingSim 2.0 (ISPASS 2026) — where two heterogeneous
+accelerators share one runtime loop and the questions become *which* device
+runs *which* phase, how the KV cache moves between them, and what the whole
+server draws in watts.
+
 ## The slot cap
 
 `max_running_requests` = 4 on the reference engine: the hard cap on requests
