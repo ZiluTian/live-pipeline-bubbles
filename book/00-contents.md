@@ -43,7 +43,7 @@ how to adapt for other engines (Chapter 13).
 
 | ch | title | the short version |
 |----|-------|-------------------|
-| [01](01-two-phases.md) | Prefill and decode | The two phases of a request, why they're different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage. |
+| [01](01-two-phases.md) | Prefill and decode | The two phases of a request, priced in FLOPs and bytes: the roofline equations behind compute-bound prefill and bandwidth-bound decode, the tensor shapes a batched pass presents to the model, and the asymmetry the whole scheduler exists to manage. |
 | [02](02-continuous-batching.md) | Continuous batching & the pass | Iteration-level scheduling, the scheduler's loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests. |
 | [03](03-kv-cache.md) | The KV cache | The fixed pool, its three-way partition, the `token_usage` trap, and the radix tree that turns yesterday's requests into today's free prefill. |
 | [04](04-chunked-prefill-retraction.md) | Chunked prefill & retraction | The chunk as a pass budget, the three admission gates, what happens when decode runs out of KV, and why retracted requests never re-enter the cache. |

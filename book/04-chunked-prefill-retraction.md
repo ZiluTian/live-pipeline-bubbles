@@ -14,6 +14,10 @@ prefill caps the prefill half of a pass at `chunked_prefill_size` tokens —
 **4,096** on the reference engine — and the chunk *is* the prefill budget of
 a pass: a hard token budget, like the slot cap is a request budget.
 
+In the shape language of Chapter 1, a chunk is a `[1, C, h]` pass — the
+same forward a decode step uses, with the sequence dimension set to 4,096
+instead of 1.
+
 It is a pure ITL/throughput knob. Smaller chunk → smoother decode (shorter
 prefill passes) at the cost of more pass overhead per prompt; larger chunk →
 less overhead, longer decode stalls. A configuration value, not a constant

@@ -132,16 +132,20 @@ prefill/decode passes. Steady state: four decode requests running —
 including, if you're reading this on the machine next to it, *this
 conversation*.
 
-| step | pass contents | what the dashboard shows |
-|------|---------------|--------------------------|
-| P0 | 4 decode tokens (one per stream) | steady decode rate (~300–600 tok/s); flat ITL |
-| one request finishes | — | running 4→3; the prompt counter jumps by its prompt size → **④ spike** in the throughput panel |
-| a 9,000-token request arrives | — | the freed slot admits it: `queue` stays 0 while it prefills; free KV drops ~4,096 for chunk 1 |
-| P1 | prefill chunk 1 (4,096) — decoders wait | the pass stretches; the 3 decoders get no token this pass → **ITL blip** in the latency panel |
-| P2 | prefill chunk 2 (4,096) | same shape; KV pressure grows |
-| P3 | prefill chunk 3 (808) | prefill done; next iteration merges the request into the running batch |
-| P4… | 4 decode tokens | full batch again; ITL recovers |
-| the 9k request finishes | — | running 4→3; prompt counter jumps ~9,000 in one window → **④ spike** |
+The *shape* column is what the model actually receives each pass (Chapter
+1, "The pass, as shapes"): one token per stream for a decode pass, a flat
+list of prompt tokens for a prefill pass.
+
+| step | pass contents | shape (what the GPU sees) | what the dashboard shows |
+|------|---------------|---------------------------|--------------------------|
+| P0 | 4 decode tokens (one per stream) | `[4, 1, h]` | steady decode rate (~300–600 tok/s); flat ITL |
+| one request finishes | — | — | running 4→3; the prompt counter jumps by its prompt size → **④ spike** in the throughput panel |
+| a 9,000-token request arrives | — | — | the freed slot admits it: `queue` stays 0 while it prefills; free KV drops ~4,096 for chunk 1 |
+| P1 | prefill chunk 1 (4,096) — decoders wait | `[1, 4,096, h]` | the pass stretches; the 3 decoders get no token this pass → **ITL blip** in the latency panel |
+| P2 | prefill chunk 2 (4,096) | `[1, 4,096, h]` | same shape; KV pressure grows |
+| P3 | prefill chunk 3 (808) | `[1, 808, h]` | prefill done; next iteration merges the request into the running batch |
+| P4… | 4 decode tokens | `[4, 1, h]` | full batch again; ITL recovers |
+| the 9k request finishes | — | — | running 4→3; prompt counter jumps ~9,000 in one window → **④ spike** |
 
 Three things in that trace are worth staring at:
 

@@ -47,7 +47,7 @@ PARTS = [
 CHAPTERS = [
     # ---- Part I: the scheduler -------------------------------------------
     ('I', 1,  '01-two-phases',             'Prefill and decode',
-     'The two phases of a request, why they\'re different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.'),
+     'The two phases of a request, priced in FLOPs and bytes: the roofline equations behind compute-bound prefill and bandwidth-bound decode, the tensor shapes a batched pass presents to the model, and the asymmetry the whole scheduler exists to manage.'),
     ('I', 2,  '02-continuous-batching',    'Continuous batching &amp; the pass',
      'Iteration-level scheduling, the scheduler\'s loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.'),
     ('I', 3,  '03-kv-cache',               'The KV cache',
