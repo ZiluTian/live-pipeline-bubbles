@@ -6,6 +6,7 @@ static site (HTML + one CSS + one small JS + favicon + demo gif):
 
     <out>/index.html
     <out>/ch/NN-slug.html
+    <out>/sim.html, sim.css, sim.js   (the interactive scheduler simulator)
     <out>/style.css, book.js, favicon.svg, assets/demo.gif
 
 Usage:
@@ -49,7 +50,7 @@ CHAPTERS = [
     ('I', 1,  '01-two-phases',             'Prefill and decode',
      'The two phases of a request, priced in FLOPs and bytes: the roofline equations behind compute-bound prefill and bandwidth-bound decode, the tensor shapes a batched pass presents to the model, and the asymmetry the whole scheduler exists to manage.'),
     ('I', 2,  '02-continuous-batching',    'Continuous batching &amp; the pass',
-     'Iteration-level scheduling, the scheduler\'s loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.'),
+     'Iteration-level scheduling, the scheduler\'s loop, "prefill first", the mixed-pass flag, the slot cap, who waits in ①, a pass-by-pass trace, an interactive simulator, and why 2 GPUs serve 4 requests.'),
     ('I', 3,  '03-kv-cache',               'The KV cache',
      'The fixed pool, its three-way partition, the <code>token_usage</code> trap, and the radix tree that turns yesterday\'s requests into today\'s free prefill.'),
     ('I', 4,  '04-chunked-prefill-retraction', 'Chunked prefill &amp; retraction',
@@ -108,9 +109,12 @@ def render_code(m):
 
 def rewrite_links(src):
     """Rewrite relative links in Markdown *source* (so code blocks can't
-    shadow them): ../x -> GitHub blob, NN-slug.md -> ch/NN-slug.html."""
+    shadow them): ../x -> GitHub blob, NN-slug.md -> ch/NN-slug.html.
+    ../sim.html is the site's own simulator page (sibling of ch/), not a
+    repo file — it must stay site-relative."""
     src = re.sub(r'\]\((\.\./[\w./-]+)\)',
-                 lambda m: '](' + REPO + '/blob/main/' + m.group(1)[3:] + ')', src)
+                 lambda m: m.group(0) if m.group(1) == '../sim.html'
+                 else '](' + REPO + '/blob/main/' + m.group(1)[3:] + ')', src)
     src = re.sub(r'\]\((\d\d-[\w-]+\.md)\)',
                  lambda m: '](ch/' + m.group(1)[:-3] + '.html)', src)
     return src
@@ -322,6 +326,7 @@ def build_index(front_md):
     <div class="hero-stats" id="heroStats"></div>
     <div class="hero-cta">
       <a class="btn solid" href="ch/01-two-phases.html">Start reading <span>→</span></a>
+      <a class="btn ghost" href="sim.html">Try the simulator <span>→</span></a>
       <a class="btn ghost" href="#intro">Who this is for ↓</a>
     </div>
   </div>
@@ -364,7 +369,8 @@ def main():
 
     site = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'site')
     os.makedirs(a.out, exist_ok=True)
-    for f in ('style.css', 'book.js', 'favicon.svg'):
+    for f in ('style.css', 'book.js', 'favicon.svg',
+              'sim.html', 'sim.css', 'sim.js'):
         with open(os.path.join(site, f), 'rb') as src, \
                 open(os.path.join(a.out, f), 'wb') as dst:
             dst.write(src.read())

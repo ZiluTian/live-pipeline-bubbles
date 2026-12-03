@@ -70,10 +70,9 @@ Concretely (v0.5.21, reference engine):
 So on this engine, **a pass is either a prefill pass or a decode pass — not
 both.** The running decoders produce no tokens during a prefill pass; their
 inter-token latency for that step is the full prefill pass's wall time plus
-whatever follows. (SGLang *can* mix the two — `enable_mixed_chunk` merges the
-prefill batch with the running decodes via `mix_with_running()`, the
-so-called **mixed pass** — but the flag is off on the reference engine, and
-the separate-pass behavior is what the dashboard shows.)
+whatever follows. (SGLang *can* mix the two in a single pass —
+[the "Mixed passes" section](#mixed-passes-one-list-both-jobs) below is what
+that buys, and what it doesn't.)
 
 This is why a big prefill "freezes" a stream's ITL without freezing the
 engine: during a 9,000-token prefill (three 4,096-chunk passes plus a tail),
@@ -86,6 +85,70 @@ on the next iteration `get_next_batch_to_run` filters the last batch and
 merges it into the running batch (`last_batch.filter_batch()` +
 `running_batch.merge_batch()`). From that pass on, the request is a decoder —
 one token per pass, forever until it finishes.
+
+## Mixed passes: one list, both jobs
+
+"Prefill first, one kind of work per pass" is a *configuration*, not
+physics. SGLang ships a second way to run the same work — the
+`enable_mixed_chunk` flag, which merges the prefill batch with the running
+decoders via `mix_with_running()` (`schedule_batch.py`, v0.5.21) — and the
+reference engine keeps it **off**. The mechanism is almost mechanical, once
+you notice one fact: **a decode step is just a 1-token prefill.**
+
+The model never receives "prefill" and "decode" inputs. It receives one flat
+list of tokens, each carrying "how much context may I attend to"
+(`seq_lens`, Chapter 1). SGLang's unifying abstraction is the **extend** — a
+pass that appends *new* tokens to requests whose prefix is already in the KV
+cache. A prefill chunk is an extend of 4,096 tokens; a decode step is an
+extend of **one** token. So `mix_with_running()` is nearly a no-op:
+
+- re-express every running stream as a 1-token extend —
+  `set_extend_range(seqlen - 1, seqlen)` for each;
+- concatenate the chunk's tokens onto the decode tails — `input_ids` becomes
+  one flat list, `extend_lens` gains a `[1] * B` tail, and `out_cache_loc`
+  gets one KV row per token;
+- flip the mode to `ForwardMode.MIXED`. The per-request `seq_lens` already
+  keep stream A's tokens from attending stream B's — the same boundary
+  bookkeeping a multi-request prefill batch carries.
+
+| | separate passes (reference engine) | mixed pass (`enable_mixed_chunk`) |
+|---|---|---|
+| while a chunk is in flight | `[1, 4,096, h]`, then `[B, 1, h]` — **two passes** | `[1, 4,096+B, h]` — chunk tokens and B decode tails in **one** flat list |
+| decode tokens | land on the *next* pass, after each prefill pass | land *inside* the prefill pass, at its end |
+| passes per chunk | two | one |
+| KV checkpoints | chunk rows and tail rows allocated separately | one allocation covers both |
+
+What mixing *doesn't* buy is the tempting headline: it does **not** hide the
+prefill's compute from the decoders. A decoder's token is produced at the
+*end* of whichever pass carries it. Separate mode: a 30 ms chunk pass, then
+a 16 ms decode pass — the token lands at 46 ms. Mixed mode: one 46 ms pass —
+the token lands at 46 ms. Same wall-clock, same ITL blip; mixing moves the
+decode token *into* the prefill pass, it doesn't remove the prefill. What it
+*does* buy is pass overhead, not pass physics: one kernel launch, one
+TP-sync, one scheduling decision per cycle instead of two, and decode
+progress is guaranteed inside the prefill cycle (nothing can be scheduled
+between the two halves).
+
+Separate passes buy their own set of things — which is why the reference
+engine keeps the flag off:
+
+- **TTFT priority.** A chunk runs alone, so it *finishes* as fast as
+  possible. In mixed mode the chunk's completion slips by roughly one decode
+  pass (the tails are computed alongside it, in the same pass) — and that
+  slip is exactly the new request's first-token delay. For traffic where
+  TTFT dominates, separate passes are the better deal;
+- **decode-only passes at full speed.** When no prefill is due, the decoders
+  run pure `[B, 1, h]` passes with no prefill residue in the batch;
+- **one kind of work per pass.** The dashboard, this book, and the
+  [simulator](../sim.html) all model "a pass is either a prefill pass or a
+  decode pass." With the flag on, that model needs a third category.
+
+Both regimes are the *same event loop* — `get_next_batch_to_run` simply
+returns a differently-shaped batch. If you want to see the two on the same
+workload, open the [simulator](../sim.html) and toggle **Separate / Mixed**
+mid-run: in separate mode the decoder cards go ⏸ through each prefill pass,
+in mixed mode every pass is one blue-violet `[1, C+B, h]` list — and the
+token cadence barely changes, which is the whole point.
 
 ## The slot cap
 

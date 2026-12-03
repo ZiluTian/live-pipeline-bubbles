@@ -28,7 +28,10 @@ synthetic **probe** requests let you follow a *named* request through
 > batching, the KV cache and radix tree, chunked prefill, retraction, the
 > blind spots) told with this monitor as the instrument: every scheduling
 > decision gets a chapter, and every bubble in the dashboard gets a source.
-> [Table of contents](book/00-contents.md).
+> [Table of contents](book/00-contents.md). Chapter 2 ships with an
+> [interactive simulator](https://zilutian.github.io/live-pipeline-bubbles/sim.html)
+> of the scheduler's event loop — chunking, the queue, admission, and
+> separate vs mixed passes.
 
 ## Demo
 
