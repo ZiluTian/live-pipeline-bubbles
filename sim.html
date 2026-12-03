@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The scheduler, animated — Pipeline Bubbles</title>
+<meta name="description" content="An interactive simulator of an LLM engine's event loop: requests arrive, get chunked, queue, prefill one chunk per pass, and join the decode batch — in separate or mixed passes.">
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<script>(function(){try{var t=localStorage.getItem("pb-theme");if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()</script>
+<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./sim.css">
+</head>
+<body id="sim">
+<div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+<header class="topbar">
+  <a class="topbar-brand" href="index.html">Pipeline&nbsp;Bubbles<span class="brand-bub"><i class="bb1"></i><i class="bb2"></i><i class="bb3"></i></span></a>
+  <div class="topbar-right">
+    <a href="ch/02-continuous-batching.html">Chapter 02</a>
+    <a href="index.html#contents">Contents</a>
+    <button class="theme-toggle" aria-label="Toggle color theme">◐</button>
+  </div>
+</header>
+
+<main class="sim-wrap">
+  <div class="chapter-eyebrow">Interactive simulator · companion to Chapter 02</div>
+  <h1>The scheduler, animated</h1>
+  <p class="chapter-blurb">The reference engine's event loop, tick by tick: requests arrive, wait in the
+  queue, get split into 4,096-token chunks, prefill one chunk per pass, and — once the prompt is
+  done — join the decode batch. Toggle <em>separate</em> and <em>mixed</em> passes to watch whether
+  the GPU pauses decoding to run prefill, or folds both into one list.</p>
+
+  <div class="sim-controls" role="group" aria-label="Simulator controls">
+    <div class="seg" id="modeSeg" role="group" aria-label="Pass mode">
+      <button data-mode="separate" class="on">Separate passes</button>
+      <button data-mode="mixed">Mixed passes</button>
+    </div>
+    <div class="seg" id="speedSeg" role="group" aria-label="Speed">
+      <button data-speed="0.5">0.5×</button>
+      <button data-speed="1" class="on">1×</button>
+      <button data-speed="2">2×</button>
+      <button data-speed="4">4×</button>
+    </div>
+    <button class="cbtn" id="btnPlay" aria-pressed="true">⏸ Pause</button>
+    <button class="cbtn" id="btnStep">Step pass</button>
+    <button class="cbtn" id="btnAdd">+ Request</button>
+    <button class="cbtn" id="btnBurst">+ Burst ×3</button>
+    <button class="cbtn" id="btnReset">↺ Reset</button>
+  </div>
+  <p class="mode-note" id="modeNote"></p>
+
+  <div class="sim-grid">
+    <section class="sim-col" aria-label="Waiting queue">
+      <h2 class="sim-h">Waiting queue <span class="sim-count" id="queueCount">0</span></h2>
+      <p class="sim-sub">fcfs · chunk budget 4,096 · 4 slots · gate ② at 90% of the KV pool</p>
+      <div id="queueList"></div>
+    </section>
+
+    <section class="sim-col" aria-label="Current pass">
+      <h2 class="sim-h">The pass <span class="sim-sub-inline">— what the GPU runs next, and now</span></h2>
+      <div class="gpu-card" id="gpuCard" aria-live="off"></div>
+      <div class="kvbar-wrap">
+        <div class="kvbar-label"><span id="kvLabel">KV pool · 0 / 400,491 tokens</span><span>gate ② at 90%</span></div>
+        <div class="kvbar"><div class="kvbar-fill" id="kvFill"></div><i class="kvbar-gate"></i></div>
+      </div>
+    </section>
+
+    <section class="sim-col" aria-label="Running decoders">
+      <h2 class="sim-h">Running <span class="sim-count" id="runCount">0</span> / 4</h2>
+      <p class="sim-sub">one decode token per pass, per stream — the dot row is the last 22 passes</p>
+      <div id="runList"></div>
+    </section>
+  </div>
+
+  <section class="sim-col sim-timeline-col" aria-label="Pass timeline">
+    <h2 class="sim-h">Pass timeline</h2>
+    <div class="timeline" id="timeline"></div>
+    <p class="sim-sub">each block is one forward pass — width ∝ pass cost, color ∝ kind:
+      <b style="color:#3b82f6">P</b> prefill · <b style="color:#8b5cf6">D</b> decode ·
+      <b style="color:#f59e0b">M</b> mixed · <b style="color:#64748b">I</b> idle. Hover a block for its shape.</p>
+  </section>
+
+  <div class="sim-stats" id="statsRow"></div>
+
+  <section class="sim-notes-sec">
+    <h2 class="sim-h">What to look for</h2>
+    <div class="sim-notes">
+      <div class="note-card">
+        <h3>The blip</h3>
+        <p>In <b>separate</b> mode a prefill pass carries prompt tokens only. Watch the running
+        cards: during a <b style="color:#3b82f6">P</b> pass they show <span class="nd">⏸ waiting</span>
+        and their ITL dots go hollow — the GPU is <em>not</em> producing decode tokens while prefill
+        runs, and decoders resume on the next pass. That pause is the "ITL blip" the latency panel
+        measures on a live engine.</p>
+      </div>
+      <div class="note-card">
+        <h3>One list, both jobs</h3>
+        <p>In <b>mixed</b> mode the pass is one flat list, <code>[1, C+B, h]</code>: the chunk's
+        prompt tokens <em>and</em> one decode tail per running stream. The tails get their token at
+        the end of that same pass — one pass instead of two, so the token cadence barely changes
+        (mixing saves a pass's launch overhead, not the prefill's compute). A request's TTFT gets
+        about one decode pass <em>worse</em>: its chunk finishes later, carrying the tails.</p>
+      </div>
+      <div class="note-card">
+        <h3>Admission</h3>
+        <p>Four slots, fcfs. A request starts its first chunk only when a slot is free — a fifth
+        request sits in the queue while the GPU is fully busy (bubble ①). Watch a decoder finish,
+        then the queue head flip to <b>in flight</b>. The tick marks on a queue bar mark where the
+        4,096-token cuts land. Retraction (Chapter 4) is not modeled.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <span>Pipeline Bubbles — design &amp; implementation</span>
+  <span><a href="index.html">book</a> · <a href="ch/02-continuous-batching.html">chapter 02</a> · pass costs are illustrative — the reference engine is the ground truth</span>
+</footer>
+<button class="to-top" aria-label="Back to top">↑</button>
+<script src="book.js" defer></script>
+<script src="sim.js" defer></script>
+</body>
+</html>

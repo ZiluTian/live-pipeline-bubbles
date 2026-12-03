@@ -29,9 +29,10 @@
     <div class="hero-eyebrow">A design &amp; implementation book</div>
     <h1>Pipeline&nbsp;Bubbles</h1>
     <p class="hero-tag">A book about how an LLM inference engine schedules its work — and about the ~1,100-line monitor built to show you, pass by pass, exactly where it waits.</p>
-    <div class="hero-stats">14 chapters · ~109 min read · one 1,100-line Python file · zero dependencies</div>
+    <div class="hero-stats">14 chapters · ~112 min read · one 1,100-line Python file · zero dependencies</div>
     <div class="hero-cta">
       <a class="btn solid" href="ch/01-two-phases.html">Start reading <span>→</span></a>
+      <a class="btn ghost" href="sim.html">Try the simulator <span>→</span></a>
       <a class="btn ghost" href="#intro">Who this is for ↓</a>
     </div>
   </div>
@@ -62,6 +63,10 @@ SGLang v0.5.21 source; the later parts' snippets are real excerpts from
 <a href="https://github.com/ZiluTian/live-pipeline-bubbles/blob/main/server.py" target="_blank" rel="noopener"><code>server.py</code></a> — line numbers may drift as the code evolves, but
 the logic is stable. Where the engine is <em>SGLang</em>, the book says so and shows
 how to adapt for other engines (Chapter 13).</p>
+<p>Chapter 2 ships with an interactive <strong>simulator</strong> (<a href="sim.html">try it</a>): the
+reference engine's event loop, animated — requests arrive, get chunked into
+4,096-token passes, queue, prefill, and join the decode batch, in separate or
+mixed passes.</p>
 </section>
 <section class="toc-section" id="contents">
   <h2 class="sec-title">Contents</h2>
@@ -79,7 +84,7 @@ how to adapt for other engines (Chapter 13).</p>
 <a class="toc-card" href="ch/02-continuous-batching.html">
   <span class="toc-num">02</span>
   <span class="toc-title">Continuous batching &amp; the pass</span>
-  <span class="toc-blurb">Iteration-level scheduling, the scheduler's loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.</span>
+  <span class="toc-blurb">Iteration-level scheduling, the scheduler's loop, "prefill first", the mixed-pass flag, the slot cap, who waits in ①, a pass-by-pass trace, an interactive simulator, and why 2 GPUs serve 4 requests.</span>
 </a>
 <a class="toc-card" href="ch/03-kv-cache.html">
   <span class="toc-num">03</span>

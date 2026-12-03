@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>02 · Continuous batching &amp; the pass — Pipeline Bubbles</title>
-<meta name="description" content="Iteration-level scheduling, the scheduler&#x27;s loop, &quot;prefill first&quot;, the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.">
+<meta name="description" content="Iteration-level scheduling, the scheduler&#x27;s loop, &quot;prefill first&quot;, the mixed-pass flag, the slot cap, who waits in ①, a pass-by-pass trace, an interactive simulator, and why 2 GPUs serve 4 requests.">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -28,13 +28,13 @@
 <nav class="chapters" aria-label="Chapters">
 <div class="side-label side-part">Part I — The scheduler</div><a class="side-ch" href="01-two-phases.html"><span class="side-num">01</span><span class="side-title">Prefill and decode</span></a><a class="side-ch active" href="02-continuous-batching.html"><span class="side-num">02</span><span class="side-title">Continuous batching & the pass</span></a><a class="side-ch" href="03-kv-cache.html"><span class="side-num">03</span><span class="side-title">The KV cache</span></a><a class="side-ch" href="04-chunked-prefill-retraction.html"><span class="side-num">04</span><span class="side-title">Chunked prefill & retraction</span></a><a class="side-ch" href="05-blind-spots.html"><span class="side-num">05</span><span class="side-title">What the scheduler can't see</span></a><a class="side-ch" href="06-reading-the-scheduler.html"><span class="side-num">06</span><span class="side-title">Reading the scheduler</span></a><div class="side-label side-part">Part II — The instrument</div><a class="side-ch" href="07-design-decisions.html"><span class="side-num">07</span><span class="side-title">Design decisions</span></a><a class="side-ch" href="08-architecture.html"><span class="side-num">08</span><span class="side-title">Architecture</span></a><a class="side-ch" href="09-metric-aggregation.html"><span class="side-num">09</span><span class="side-title">Metric aggregation</span></a><a class="side-ch" href="10-bubble-detection.html"><span class="side-num">10</span><span class="side-title">Bubble detection</span></a><a class="side-ch" href="11-probe-layer.html"><span class="side-num">11</span><span class="side-title">The probe layer</span></a><div class="side-label side-part">Part III — The picture</div><a class="side-ch" href="12-the-dashboard.html"><span class="side-num">12</span><span class="side-title">The dashboard</span></a><a class="side-ch" href="13-portability.html"><span class="side-num">13</span><span class="side-title">Portability</span></a><a class="side-ch" href="14-pitfalls-and-lessons.html"><span class="side-num">14</span><span class="side-title">Pitfalls & lessons</span></a>
 </nav>
-<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#static-batching-and-why-it-died">Static batching, and why it died</a><a class="side-h2" href="#the-schedulers-loop">The scheduler&#x27;s loop</a><a class="side-h2" href="#the-one-rule-to-memorize-prefill-first">The one rule to memorize: prefill first</a><a class="side-h2" href="#the-slot-cap">The slot cap</a><a class="side-h2" href="#order-who-gets-in-first">Order: who gets in first</a><a class="side-h2" href="#a-pass-by-pass-trace-on-the-reference-engine">A pass-by-pass trace on the reference engine</a><a class="side-h2" href="#the-six-bubbles-as-statements-about-pass-composition">The six bubbles as statements about pass composition</a><a class="side-h2" href="#why-2-gpus-can-serve-4-concurrent-requests">Why 2 GPUs can serve 4 concurrent requests</a><a class="side-h2" href="#where-this-leaves-us">Where this leaves us</a></nav>
+<nav aria-label="On this page"><div class="side-label">On this page</div><a class="side-h2" href="#static-batching-and-why-it-died">Static batching, and why it died</a><a class="side-h2" href="#the-schedulers-loop">The scheduler&#x27;s loop</a><a class="side-h2" href="#the-one-rule-to-memorize-prefill-first">The one rule to memorize: prefill first</a><a class="side-h2" href="#mixed-passes-one-list-both-jobs">Mixed passes: one list, both jobs</a><a class="side-h2" href="#the-slot-cap">The slot cap</a><a class="side-h2" href="#order-who-gets-in-first">Order: who gets in first</a><a class="side-h2" href="#a-pass-by-pass-trace-on-the-reference-engine">A pass-by-pass trace on the reference engine</a><a class="side-h2" href="#the-six-bubbles-as-statements-about-pass-composition">The six bubbles as statements about pass composition</a><a class="side-h2" href="#why-2-gpus-can-serve-4-concurrent-requests">Why 2 GPUs can serve 4 concurrent requests</a><a class="side-h2" href="#where-this-leaves-us">Where this leaves us</a></nav>
 </aside>
 <main class="content">
 <article>
-  <div class="chapter-eyebrow">Part I · Chapter 02 · 12 min read</div>
+  <div class="chapter-eyebrow">Part I · Chapter 02 · 15 min read</div>
   <h1>Continuous batching &amp; the pass</h1>
-  <p class="chapter-blurb">Iteration-level scheduling, the scheduler's loop, "prefill first", the slot cap, who waits in ①, a pass-by-pass trace, and why 2 GPUs serve 4 requests.</p>
+  <p class="chapter-blurb">Iteration-level scheduling, the scheduler's loop, "prefill first", the mixed-pass flag, the slot cap, who waits in ①, a pass-by-pass trace, an interactive simulator, and why 2 GPUs serve 4 requests.</p>
   <p class="dropcap">Chapter 1 established the tension: bursts of compute-bound prefill, a drip of
 bandwidth-bound decode, one GPU. This chapter is how the engine resolves it —
 and it resolves it at a granularity that surprises first-time readers: the
@@ -97,10 +97,9 @@ runs.</strong></p>
 <p>So on this engine, <strong>a pass is either a prefill pass or a decode pass — not
 both.</strong> The running decoders produce no tokens during a prefill pass; their
 inter-token latency for that step is the full prefill pass's wall time plus
-whatever follows. (SGLang <em>can</em> mix the two — <code>enable_mixed_chunk</code> merges the
-prefill batch with the running decodes via <code>mix_with_running()</code>, the
-so-called <strong>mixed pass</strong> — but the flag is off on the reference engine, and
-the separate-pass behavior is what the dashboard shows.)</p>
+whatever follows. (SGLang <em>can</em> mix the two in a single pass —
+<a href="#mixed-passes-one-list-both-jobs">the "Mixed passes" section</a> below is what
+that buys, and what it doesn't.)</p>
 <p>This is why a big prefill "freezes" a stream's ITL without freezing the
 engine: during a 9,000-token prefill (three 4,096-chunk passes plus a tail),
 the other decoders get <em>no tokens at all</em> for those passes, then resume. The
@@ -111,6 +110,90 @@ on the next iteration <code>get_next_batch_to_run</code> filters the last batch 
 merges it into the running batch (<code>last_batch.filter_batch()</code> +
 <code>running_batch.merge_batch()</code>). From that pass on, the request is a decoder —
 one token per pass, forever until it finishes.</p>
+<h2 id="mixed-passes-one-list-both-jobs">Mixed passes: one list, both jobs</h2>
+<p>"Prefill first, one kind of work per pass" is a <em>configuration</em>, not
+physics. SGLang ships a second way to run the same work — the
+<code>enable_mixed_chunk</code> flag, which merges the prefill batch with the running
+decoders via <code>mix_with_running()</code> (<code>schedule_batch.py</code>, v0.5.21) — and the
+reference engine keeps it <strong>off</strong>. The mechanism is almost mechanical, once
+you notice one fact: <strong>a decode step is just a 1-token prefill.</strong></p>
+<p>The model never receives "prefill" and "decode" inputs. It receives one flat
+list of tokens, each carrying "how much context may I attend to"
+(<code>seq_lens</code>, Chapter 1). SGLang's unifying abstraction is the <strong>extend</strong> — a
+pass that appends <em>new</em> tokens to requests whose prefix is already in the KV
+cache. A prefill chunk is an extend of 4,096 tokens; a decode step is an
+extend of <strong>one</strong> token. So <code>mix_with_running()</code> is nearly a no-op:</p>
+<ul>
+<li>re-express every running stream as a 1-token extend —
+  <code>set_extend_range(seqlen - 1, seqlen)</code> for each;</li>
+<li>concatenate the chunk's tokens onto the decode tails — <code>input_ids</code> becomes
+  one flat list, <code>extend_lens</code> gains a <code>[1] * B</code> tail, and <code>out_cache_loc</code>
+  gets one KV row per token;</li>
+<li>flip the mode to <code>ForwardMode.MIXED</code>. The per-request <code>seq_lens</code> already
+  keep stream A's tokens from attending stream B's — the same boundary
+  bookkeeping a multi-request prefill batch carries.</li>
+</ul>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th></th>
+<th>separate passes (reference engine)</th>
+<th>mixed pass (<code>enable_mixed_chunk</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>while a chunk is in flight</td>
+<td><code>[1, 4,096, h]</code>, then <code>[B, 1, h]</code> — <strong>two passes</strong></td>
+<td><code>[1, 4,096+B, h]</code> — chunk tokens and B decode tails in <strong>one</strong> flat list</td>
+</tr>
+<tr>
+<td>decode tokens</td>
+<td>land on the <em>next</em> pass, after each prefill pass</td>
+<td>land <em>inside</em> the prefill pass, at its end</td>
+</tr>
+<tr>
+<td>passes per chunk</td>
+<td>two</td>
+<td>one</td>
+</tr>
+<tr>
+<td>KV checkpoints</td>
+<td>chunk rows and tail rows allocated separately</td>
+<td>one allocation covers both</td>
+</tr>
+</tbody>
+</table></div>
+<p>What mixing <em>doesn't</em> buy is the tempting headline: it does <strong>not</strong> hide the
+prefill's compute from the decoders. A decoder's token is produced at the
+<em>end</em> of whichever pass carries it. Separate mode: a 30 ms chunk pass, then
+a 16 ms decode pass — the token lands at 46 ms. Mixed mode: one 46 ms pass —
+the token lands at 46 ms. Same wall-clock, same ITL blip; mixing moves the
+decode token <em>into</em> the prefill pass, it doesn't remove the prefill. What it
+<em>does</em> buy is pass overhead, not pass physics: one kernel launch, one
+TP-sync, one scheduling decision per cycle instead of two, and decode
+progress is guaranteed inside the prefill cycle (nothing can be scheduled
+between the two halves).</p>
+<p>Separate passes buy their own set of things — which is why the reference
+engine keeps the flag off:</p>
+<ul>
+<li><strong>TTFT priority.</strong> A chunk runs alone, so it <em>finishes</em> as fast as
+  possible. In mixed mode the chunk's completion slips by roughly one decode
+  pass (the tails are computed alongside it, in the same pass) — and that
+  slip is exactly the new request's first-token delay. For traffic where
+  TTFT dominates, separate passes are the better deal;</li>
+<li><strong>decode-only passes at full speed.</strong> When no prefill is due, the decoders
+  run pure <code>[B, 1, h]</code> passes with no prefill residue in the batch;</li>
+<li><strong>one kind of work per pass.</strong> The dashboard, this book, and the
+  <a href="../sim.html">simulator</a> all model "a pass is either a prefill pass or a
+  decode pass." With the flag on, that model needs a third category.</li>
+</ul>
+<p>Both regimes are the <em>same event loop</em> — <code>get_next_batch_to_run</code> simply
+returns a differently-shaped batch. If you want to see the two on the same
+workload, open the <a href="../sim.html">simulator</a> and toggle <strong>Separate / Mixed</strong>
+mid-run: in separate mode the decoder cards go ⏸ through each prefill pass,
+in mixed mode every pass is one blue-violet <code>[1, C+B, h]</code> list — and the
+token cadence barely changes, which is the whole point.</p>
 <h2 id="the-slot-cap">The slot cap</h2>
 <p><code>max_running_requests</code> = 4 on the reference engine: the hard cap on requests
 in the running batch. The cap is not a hardware limit — it is a
