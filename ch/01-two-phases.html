@@ -32,7 +32,7 @@
 </aside>
 <main class="content">
 <article>
-  <div class="chapter-eyebrow">Part I · Chapter 01 · 5 min read</div>
+  <div class="chapter-eyebrow">Part I · Chapter 01 · 6 min read</div>
   <h1>Prefill and decode</h1>
   <p class="chapter-blurb">The two phases of a request, why they're different animals (compute vs memory bandwidth), and the asymmetry the whole scheduler exists to manage.</p>
   <p class="dropcap">Before we can watch a scheduler, we have to know what it is scheduling. Every
@@ -55,9 +55,10 @@ for <em>many</em> prompts at once, sharing one GPU.</p>
   the <em>entire</em> conversation (prompt + everything generated so far) from the
   <strong>KV cache</strong>, computes one new token, and appends its KV.</li>
 </ul>
-<p>The two phases almost never overlap inside a single request — prefill must
-finish before the first decode token exists. But a serving engine runs <em>many</em>
-requests at once, and that is where the scheduler lives.</p>
+<p>The two phases never overlap inside a single request: the first decode
+token is the <em>output</em> of prefill, so no decode step can exist before
+prefill has finished. But a serving engine runs <em>many</em> requests at once,
+and that is where the scheduler lives.</p>
 <h2 id="prefill-the-big-parallel-pass">Prefill: the big parallel pass</h2>
 <p>In prefill, all of the prompt's tokens are available at once, so the compute
 is <em>parallel across tokens</em>: one large batched forward over <code>prompt_tokens</code>.
@@ -156,9 +157,14 @@ both consume.</p>
   The budget exists because one giant prefill would stall every decoder for
   its whole duration.</li>
 </ul>
-<p>A single request can't overlap its own phases, but the engine can overlap
-<em>requests</em>: while one request prefills, others decode. What one pass
-actually contains, and who gets to be in it, is the next chapter.</p>
+<p>A single request can't overlap its own phases — but the engine overlaps
+<em>requests</em>, and that is where the subtlety is: the phases are interleaved
+<em>across passes</em>, not inside one. While a new request is being prefilled,
+the running decoders do not get a token — they wait, and their
+inter-token latency stretches over those prefill passes (the ITL blip you
+will see in the dashboard later). Pass by pass, the scheduler decides
+which kind of work runs next — prefill if there is prefill work, otherwise
+decode; who gets admitted, and on what budgets, is the next chapter.</p>
 <h2 id="a-number-sense-for-the-reference-engine">A number sense for the reference engine</h2>
 <p>The engine this book watches (SGLang v0.5.21 serving
 <code>RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead</code>):</p>

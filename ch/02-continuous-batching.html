@@ -76,8 +76,9 @@ and found nothing</em>, which is why ⑤ is a state the dashboard can read rathe
 than a process that has died. Second, step 2 is the entire scheduler:
 <em>which requests, in what composition, run this pass?</em></p>
 <h2 id="the-one-rule-to-memorize-prefill-first">The one rule to memorize: prefill first</h2>
-<p><code>get_next_batch_to_run()</code> is long, but its decision reduces to one rule, and
-it is the single most important fact for reading the dashboard:</p>
+<p><code>get_next_batch_to_run()</code> is long, but its decision reduces to one rule —
+and it answers the question Chapter 1 left open, because a pass carries
+<em>one kind of work, not both</em>:</p>
 <blockquote>
 <p><strong>If there is prefill work, the prefill runs. Otherwise the decode batch
 runs.</strong></p>
