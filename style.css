@@ -455,3 +455,21 @@ td code, th code { white-space: normal; }
   .hero h1 { color: #000; }
   .codecard { box-shadow: none; }
 }
+
+html { scroll-padding-top: 68px; }
+@media screen and (max-width: 840px) {
+  .topbar { height: 78px; padding: 0 12px 29px; gap: 8px; }
+  .topbar-right { gap: 8px; }
+  .topbar .book-repo { position:absolute; bottom:0; left:0; right:0; text-align:center; line-height:30px; }
+  .sidebar { top:78px; }
+  html { scroll-padding-top: 90px; }
+  body { padding-top:22px; }
+}
+@media screen and (max-width: 480px) {
+  .topbar-brand .brand-bub { display:none; }
+  .topbar-brand { font-size:15px; }
+  .topbar-right a:not(.book-repo) { font-size:12px; }
+}
+@media screen and (max-width: 375px) {
+  .topbar-right a:not(.book-repo) { max-width:60px; line-height:1.1; }
+}
