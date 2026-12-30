@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>03 · The KV cache — Pipeline Bubbles</title>
+<meta name="author" content="Zilu Tian"><title>03 · The KV cache — Pipeline Bubbles</title>
 <meta name="description" content="The fixed pool, its three-way partition, the token_usage trap, and the radix tree that turns yesterday&#x27;s requests into today&#x27;s free prefill.">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -33,7 +33,7 @@
 <main class="content">
 <article>
   <div class="chapter-eyebrow">Part I · Chapter 03 · 6 min read</div>
-  <h1>The KV cache</h1>
+  <h1>The KV cache</h1><a rel="author" href="/live-pipeline-bubbles/author.html" style="display:inline-flex;align-items:center;gap:10px;margin:8px 0 16px;font:600 15px/1.4 system-ui;letter-spacing:0;text-transform:none;color:inherit;text-decoration:none"><span aria-hidden="true" style="display:inline-grid;place-items:center;border:1.5px solid currentColor;border-radius:7px;width:27px;height:27px;font: bold 14px/1 monospace;letter-spacing:-1px;transform:rotate(-6deg)">ZT</span>Zilu Tian</a>
   <p class="chapter-blurb">The fixed pool, its three-way partition, the <code>token_usage</code> trap, and the radix tree that turns yesterday's requests into today's free prefill.</p>
   <p class="dropcap">Chapter 2 gave us the pass — the unit of time. This chapter is the unit of
 space: the <strong>KV cache</strong>, the engine's fixed, finite working set. Every pass
